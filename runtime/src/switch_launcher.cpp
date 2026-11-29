@@ -35,6 +35,7 @@
 
 #include "boot_banner.h"
 extern "C" void AuroraSwitchRestoreControllers();  // aurora-main/lib/switch/input_switch.cpp
+#include "retro_pack_state.h"
 #include "retro_rewind_download.h"
 #include "runtime_config.h"
 #include "runtime_product.h"
@@ -47,6 +48,9 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using SwitchImport::DataState;
 using SwitchImport::DiscImage;
+
+// Defined only in DriftDroid Builder builds (tools/pc-builder/DriftDroidBuilder/Builder.cs).
+extern "C" __attribute__((weak)) const char* RuntimeBuiltRetroCodeSha256();
 
 namespace {
 
@@ -573,6 +577,8 @@ struct Ui {
     DataState dataState = DataState::Missing;
     bool retroRewindApp = false;   // RetroRewind.nro is beside this app (base game only)
     bool retroRewindPack = false;  // the RetroRewind6 folder is on the card
+    // Whether that pack's game code is the one this build was translated from.
+    RetroPackState retroPackState = RetroPackState::Ready;
 
     // Import list
     std::vector<DiscImage> images;
@@ -692,9 +698,35 @@ bool FileExists(const char* path) {
     return false;
 }
 
+// The Code.pul this program's Retro Rewind code was translated from. A DriftDroid Builder build
+// carries its own (tools/pc-builder writes it beside the translated code); otherwise it is the
+// release the console's downloader installs.
+const char* BuiltRetroCodeSha256() {
+    if (RuntimeBuiltRetroCodeSha256 != nullptr) {
+        return RuntimeBuiltRetroCodeSha256();
+    }
+    return RetroRewindDownload::PinnedRelease().codePulSha256;
+}
+
+bool RetroPackOutdated(const Ui& ui) {
+    return ui.retroRewindPack && ui.retroPackState != RetroPackState::Ready;
+}
+
+const char* RetroPackOutdatedLabel(const Ui& ui) {
+    return ui.retroPackState == RetroPackState::UpdateAvailable ? "Update Retro Rewind" : "Pack does not match";
+}
+
+constexpr const char* kRetroMismatchNotice =
+    "This DriftDroid was built for a different Retro Rewind. Copy that release's RetroRewind6 folder to the SD card.";
+
 void RefreshData(Ui& ui) {
     ui.dataState = SwitchImport::GetDataState(ui.dataRoot);
-    ui.retroRewindPack = !SwitchFindRetroRewindRoot().empty();
+    const std::string retroRoot = SwitchFindRetroRewindRoot();
+    ui.retroRewindPack = !retroRoot.empty();
+    ui.retroPackState = ui.retroRewindPack
+        ? CheckRetroPack(RetroRewindDownload::InstalledCodeSha256(retroRoot), BuiltRetroCodeSha256(),
+                         RetroRewindDownload::LatestCodeSha256())
+        : RetroPackState::Ready;
     ui.retroRewindApp = !RuntimeProduct::IsRetroRewind() && FileExists(kRetroRewindNro);
 }
 
@@ -753,7 +785,12 @@ void DrawHome(Ui& ui) {
         break;
     }
     if (retroRewind && installed) {
-        if (ui.retroRewindPack) {
+        if (RetroPackOutdated(ui)) {
+            status = ui.retroPackState == RetroPackState::UpdateAvailable
+                ? "The Retro Rewind pack on the SD card is for another version. Select the banner to update it."
+                : "The Retro Rewind pack on the SD card is for another version.";
+            dot = kWarn;
+        } else if (ui.retroRewindPack) {
             status = "Mario Kart Wii (PAL) and the Retro Rewind pack are ready.";
         } else {
             status = "The Retro Rewind pack is not on the SD card yet. Select the banner to download it.";
@@ -791,6 +828,8 @@ void DrawHome(Ui& ui) {
             locked = "Needs RetroRewind.nro";
         } else if (!ui.retroRewindPack) {
             locked = kRetroRewindDownloadLabel;
+        } else if (RetroPackOutdated(ui)) {
+            locked = RetroPackOutdatedLabel(ui);
         } else if (!installed) {
             locked = "Install the game first";
         }
@@ -798,8 +837,10 @@ void DrawHome(Ui& ui) {
             if (locked != nullptr) {
                 if (!ui.retroRewindApp) {
                     Notify(ui, "Put RetroRewind.nro in /switch/WiiCompiled on the SD card.");
-                } else if (!ui.retroRewindPack) {
+                } else if (!ui.retroRewindPack || ui.retroPackState == RetroPackState::UpdateAvailable) {
                     Go(ui, Screen::RetroDialog);
+                } else if (ui.retroPackState == RetroPackState::NeedsMatchingPack) {
+                    Notify(ui, kRetroMismatchNotice, kBad, 8);
                 } else {
                     Notify(ui, "Install Mario Kart Wii first.");
                 }
@@ -821,6 +862,8 @@ void DrawHome(Ui& ui) {
             locked = "Install with ISO/WBFS";
         } else if (!ui.retroRewindPack) {
             locked = kRetroRewindDownloadLabel;
+        } else if (RetroPackOutdated(ui)) {
+            locked = RetroPackOutdatedLabel(ui);
         }
         if (BannerButton("##play", g_retroBanner, bx, y, bw, bh, locked)) {
             if (locked == nullptr && appletMode) {
@@ -829,6 +872,8 @@ void DrawHome(Ui& ui) {
                 ui.starting = true;
             } else if (!installed) {
                 openImport();
+            } else if (ui.retroPackState == RetroPackState::NeedsMatchingPack && ui.retroRewindPack) {
+                Notify(ui, kRetroMismatchNotice, kBad, 8);
             } else {
                 Go(ui, Screen::RetroDialog);
             }
@@ -1198,12 +1243,15 @@ void DrawRetroDialog(Ui& ui) {
     g.dl->AddRect(g.P(x, y), g.P(x + w, y + h), kBorder, 22.0f * g.s, 0, 1.0f * g.s);
 
     const bool resume = FileExists(kRetroRewindPartialDir);
-    Text(x + 44, y + 40, 38, kText, ui.retroRewindPack ? "Download Retro Rewind again?" : "Download Retro Rewind?");
+    const bool update = RetroPackOutdated(ui);
+    Text(x + 44, y + 40, 38, kText,
+         update ? "Update Retro Rewind?" : ui.retroRewindPack ? "Download Retro Rewind again?" : "Download Retro Rewind?");
     const std::string line1 = Fmt("Version %s, straight from the official Retro Rewind server.", RetroRewindDownload::PinnedVersion());
     TextFit(x + 44, y + 110, 24, kText, line1.c_str(), w - 88);
     TextFit(x + 44, y + 154, 21, kMuted,
             resume ? "Continues the download that was started before."
-                   : "About 1.8 GB to download; needs Wi-Fi and 2.3 GB free on the SD card.", w - 88);
+            : update ? "Usually a small update. A very old pack is downloaded again (about 1.8 GB)."
+                     : "About 1.8 GB to download; needs Wi-Fi and 2.3 GB free on the SD card.", w - 88);
     TextFit(x + 44, y + 190, 21, kMuted, "It can take 10 to 30 minutes. Keep the console on.", w - 88);
     if (ui.retroRewindPack) {
         TextFit(x + 44, y + 226, 21, kMuted, "The pack you have now stays in use until the new one is complete.", w - 88);
@@ -1306,7 +1354,11 @@ void DrawDone(Ui& ui) {
         }
     } else if (ui.resultOk) {
         if (Button("##play", "Play now", nullptr, bx, by, bw, 74, Tone::Primary, true, ui.focusPending)) {
-            ui.starting = true;
+            if (RuntimeProduct::IsRetroRewind() && (!ui.retroRewindPack || RetroPackOutdated(ui))) {
+                Go(ui, Screen::Home);  // the Retro Rewind banner there offers the pack
+            } else {
+                ui.starting = true;
+            }
         }
         by += 86;
         if (Button("##menu", "Back to menu", nullptr, bx, by, bw, 74, Tone::Normal)) {
@@ -1948,7 +2000,8 @@ bool SwitchRunLauncher() {
     // is up while Retro Rewind starts instead of a black screen.
     if (FileExists(kSkipLauncherFlag)) {
         std::remove(kSkipLauncherFlag);
-        if (RuntimeProduct::IsRetroRewind() && ui.dataState == DataState::Ready && ui.retroRewindPack) {
+        if (RuntimeProduct::IsRetroRewind() && ui.dataState == DataState::Ready && ui.retroRewindPack &&
+            !RetroPackOutdated(ui)) {
             ui.starting = true;
         }
     }

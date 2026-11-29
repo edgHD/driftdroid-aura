@@ -27,10 +27,10 @@ android {
         applicationId = "com.driftdroid.aura"
         minSdk = 29
         targetSdk = 34
-        // DriftDroid Aura, a fork of DriftDroid 1.4.0. versionCode = upstream code (7) x 100 + this
+        // DriftDroid Aura, a fork of DriftDroid 1.4.1. versionCode = upstream code (8) x 100 + this
         // fork's build number, so it stays above upstream and keeps rising across fork releases.
-        versionCode = 701
-        versionName = "1.4.0-aura.1"
+        versionCode = 801
+        versionName = "1.4.1-aura.1"
 
         ndk {
             abiFilters += "arm64-v8a"
