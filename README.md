@@ -42,7 +42,7 @@ touch controls, motion steering or a real controller.
 > You need your own legally dumped copy of the **PAL** version of Mario Kart Wii. Nothing in this
 > repo, in any release APK, or in the build process contains or downloads Nintendo IP.
 
-Current version: **1.4.0-aura.1**, based on DriftDroid 1.4.0 (Retro Rewind 6.13.4).
+Current version: **1.4.1-aura.1**, based on DriftDroid 1.4.1 (Retro Rewind 6.13.5).
 
 ## Screenshots
 
@@ -166,9 +166,10 @@ Retro Rewind and your mods all stay.
 
 **Game packs (optional).** Release APKs contain the game code. DriftDroid Aura doesn't change it, so it
 uses [DriftDroid Builder](https://github.com/dorPXP/driftdroid/releases) from the original project:
-run the Builder of the matching DriftDroid version (1.4.0) on a PC, then import the pack with
-**Settings → Import game pack**. A game pack is only needed for a newer Retro Rewind than the one
-built in. The Builder is also how the original project makes its Switch version.
+run the Builder of the matching DriftDroid version (1.4.1) on a Windows 10/11 or Linux (x86-64) PC
+(there is no macOS version of the Builder yet), then import the pack with **Settings → Import game
+pack**. A game pack is only needed for a newer Retro Rewind than the one built in. The Builder is
+also how the original project makes its Switch version.
 
 > [!CAUTION]
 > Only install builds from this repository's own Releases page. Don't install an APK someone shared
@@ -183,7 +184,7 @@ Only when you use the feature that needs it:
 | `update.rwfc.net`, `cdn.update.rwfc.net` | Downloading and updating Retro Rewind |
 | `rwfc.net` | Rooms and the Leaderboard (Retro WFC's public API, read-only) |
 | `gamebanana.com` and its subdomains | Browsing and downloading mods (GameBanana's public API) |
-| `studio.mii.nintendo.com` | Pictures of Miis. The Mii's appearance is sent to Nintendo's public Mii renderer. Turn **Settings → Mii pictures** off to use simple offline drawings instead |
+| `studio.mii.nintendo.com` | Pictures of Miis, only if you turn them on. Off until you say yes: the app asks once on the Profile page, and **Settings → Mii pictures** changes it. When on, each Mii's looks (never names or friend codes) are sent to Nintendo's public Mii renderer; when off, simple pictures are drawn on the phone |
 
 Online play itself goes to the Retro WFC servers from inside the game, exactly as on a Wii or in
 Dolphin. Nothing is collected by this project.
@@ -218,8 +219,9 @@ Retro Rewind's game logic lives in `Binaries/Code.pul`, and because the game is 
 time rather than emulated, that file has to be compiled into the app. So:
 
 - A Retro Rewind update that changes only **tracks, characters or other assets** works immediately.
-- An update that changes **game code** needs a new build (or a new game pack). The app detects this
-  before downloading anything large and leaves your working install alone.
+- An update that changes **game code** needs new game code: either a new build, or a game pack made
+  on your PC with DriftDroid Builder, which always takes the newest Retro Rewind. The app detects
+  this before downloading anything large and leaves your working install alone.
 
 ## Tips and troubleshooting
 
@@ -300,6 +302,9 @@ formats (saves, the Mii file, archives, the online APIs), and checked on an Andr
 
 - **[DriftDroid](https://github.com/dorPXP/driftdroid)** by dorPXP - the Android port this fork is
   built on, and DriftDroid Builder.
+- **Tomas ([TomasUribe](https://github.com/TomasUribe))** - DriftDroid's Switch work that came over
+  with it: single sideways Joy-Con support, the Wii Menu banner while the game starts, and the build
+  patches (sqlite3, abseil for Dawn, GCC 15 link fixes).
 - **[WiiCompiled](https://github.com/patchzyy/Wiicompiled)** by patchzyy - the static recompilation
   of Mario Kart Wii underneath it all.
 - **[Wheel Wizard](https://github.com/TeamWheelWizard/WheelWizard)** by Team Wheel Wizard - the PC
@@ -338,4 +343,7 @@ WiiCompiled must be licensed under GPL v3.0.
 
 Not affiliated with, endorsed by, or associated with Nintendo, Retro Rewind, GameBanana or Team
 Wheel Wizard. Mario Kart Wii and Mii are trademarks of Nintendo. No Nintendo intellectual property
-is contained in, distributed with, or obtainable through this project.
+is contained in or distributed with this project. Two optional features reach outside it: if you
+turn on online Mii pictures, the Mii images are rendered by Nintendo's public Mii Studio service
+(only a Mii's looks are sent, never names or friend codes), and the Mods page lists third-party
+files hosted by GameBanana. This project does not host or provide either.
