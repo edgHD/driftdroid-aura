@@ -1,8 +1,11 @@
 package com.driftdroid.android
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,11 +13,13 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -203,7 +208,12 @@ class ModePickerActivity : Activity(), SheetThemed {
 
     // --- Shell ---
 
-    /** One destination in the tab bar or rail: its icon on a slanted green plate when picked, and a label. */
+    /**
+     * One destination in the tab bar or rail: its icon on a slanted green plate when picked, and a
+     * label. A press (or a controller's focus) shows on that plate's shape - a faint green slant, or
+     * the green one dimming - and the item gives a little push; no box around the whole item.
+     */
+    @SuppressLint("ClickableViewAccessibility")
     private inner class NavItem(val tab: Tab) {
         val root: LinearLayout = Lx.vbox(this@ModePickerActivity)
         private val icon = ImageView(this@ModePickerActivity)
@@ -213,20 +223,35 @@ class ModePickerActivity : Activity(), SheetThemed {
             root.gravity = Gravity.CENTER
             val p = dp(15f)
             icon.setPadding(p, dp(4f), p, dp(4f))
+            // The icon's plate takes the item's pressed and focused states, so the ripple stays in its slant.
+            icon.isDuplicateParentStateEnabled = true
             root.addView(icon, Lx.lp(this@ModePickerActivity, 56f, 30f))
             label.letterSpacing = 0.08f
             root.addView(label, Lx.lp(this@ModePickerActivity, -2f, -2f, top = 4f))
-            root.background = Lx.pressable(this@ModePickerActivity, android.graphics.Color.TRANSPARENT, 8f)
             root.contentDescription = T(tab.label)
             root.setOnClickListener {
                 UiSounds.playClick(this@ModePickerActivity)
                 navigate(tab)
             }
+            root.setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> v.animate().scaleX(PUSHED).scaleY(PUSHED).setDuration(90).setInterpolator(null).start()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(220).setInterpolator(OvershootInterpolator(3f)).start()
+                }
+                false
+            }
         }
 
         fun paint(selected: Boolean) {
             icon.setImageDrawable(IconDrawable(tab.icon, if (selected) Lx.ACCENT_TEXT else Lx.MUTED))
-            icon.background = if (selected) SlantDrawable(Lx.ACCENT, 0, 0f, dp(3f).toFloat()) else null
+            val slant = dp(3f).toFloat()
+            icon.background =
+                RippleDrawable(
+                    ColorStateList.valueOf(if (selected) 0x33000000 else Lx.alpha(Lx.ACCENT, 0.3f)),
+                    if (selected) SlantDrawable(Lx.ACCENT, 0, 0f, slant) else null,
+                    SlantDrawable(android.graphics.Color.WHITE, 0, 0f, slant),
+                )
             label.setTextColor(if (selected) Lx.TEXT else Lx.FAINT)
             root.isSelected = selected
         }
@@ -1166,6 +1191,10 @@ class ModePickerActivity : Activity(), SheetThemed {
         private const val STATE_TAB = "tab"
         private const val BOTTOM_BAR_DP = 66f
         private const val RAIL_DP = 88f
+
+        /** How far a nav item shrinks under a finger. */
+        private const val PUSHED = 0.92f
+
         private const val REQUEST_CODE_PICK_RETRO_REWIND_FOLDER = 0x52520000 // "RR"
         private const val REQUEST_CODE_PICK_RETRO_REWIND_ZIP = 0x52520001
         private const val REQUEST_CODE_OPEN_DOCUMENT = 0x4C4E0001 // "LN"
