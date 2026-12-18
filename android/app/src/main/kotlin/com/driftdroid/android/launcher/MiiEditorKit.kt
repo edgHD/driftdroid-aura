@@ -38,13 +38,25 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Square cells, [columns] to a row, [gapPx] apart. */
+/**
+ * Square cells, [columns] to a row, [gapPx] apart. With a [maxHeight] for [fitRows] rows, the cells
+ * shrink (down to [leastCell]) so those rows fit in it, and the grid centres.
+ */
 internal class FixedGrid(context: Context, private val columns: Int, private val gapPx: Int) : ViewGroup(context) {
     private var cell = 0
+    private var inset = 0
+    var maxHeight = Int.MAX_VALUE
+    var fitRows = 0
+    var leastCell = 0
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
         cell = max(1, (width - gapPx * (columns - 1)) / columns)
+        if (fitRows > 0 && maxHeight < Int.MAX_VALUE) {
+            val byHeight = (maxHeight - paddingTop - paddingBottom - gapPx * (fitRows - 1)) / fitRows
+            cell = max(1, min(cell, max(leastCell, byHeight)))
+        }
+        inset = max(0, (width - columns * cell - (columns - 1) * gapPx) / 2)
         val spec = MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY)
         for (i in 0 until childCount) getChildAt(i).measure(spec, spec)
         val rows = (childCount + columns - 1) / columns
@@ -53,7 +65,7 @@ internal class FixedGrid(context: Context, private val columns: Int, private val
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         for (i in 0 until childCount) {
-            val x = paddingLeft + (i % columns) * (cell + gapPx)
+            val x = paddingLeft + inset + (i % columns) * (cell + gapPx)
             val y = paddingTop + (i / columns) * (cell + gapPx)
             getChildAt(i).layout(x, y, x + cell, y + cell)
         }
@@ -63,17 +75,22 @@ internal class FixedGrid(context: Context, private val columns: Int, private val
 /**
  * A part picker a page at a time: [columns] x [rows] choices, with arrows and the page number under
  * them, and a sideways swipe to turn the page. [make] builds the view for choice i; [update]
- * refreshes one already on screen (its picture, whether it's picked).
+ * refreshes one already on screen (its picture, whether it's picked). Given a [maxHeight], the
+ * choices shrink so a whole page and its arrows fit in it: one screen, no scrolling.
  */
 @SuppressLint("ViewConstructor")
 internal class PartPager(
     context: Context,
     private val count: Int,
     private val columns: Int,
-    rows: Int,
+    private val rows: Int,
     private val make: (Int) -> View,
     private val update: (View, Int) -> Unit,
 ) : LinearLayout(context) {
+    /** The most height the page and its arrows may take, worked out as it's measured; null for no limit. */
+    var maxHeight: (() -> Int)? = null
+
+    private var footer: View? = null
     private val perPage = columns * rows
     private val pages = (count + perPage - 1) / perPage
     var page = 0
@@ -95,8 +112,35 @@ internal class PartPager(
             footer.addView(pageLabel, Lx.lp(context, 84f, -2f))
             footer.addView(next)
             addView(footer, Lx.lp(context, top = 8f))
+            this.footer = footer
         }
+        // A picker with fewer choices than a page fits only the rows it has.
+        cells.fitRows = minOf(rows, (count + columns - 1) / columns)
+        cells.leastCell = Lx.dp(context, LEAST_CELL)
         show()
+    }
+
+    companion object {
+        /** The smallest a choice may shrink to, in dp. */
+        const val LEAST_CELL = 48f
+
+        /** The room the page arrows take under the choices, in dp: the buttons and the space above them. */
+        const val FOOTER = 44f
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val limit = maxHeight?.invoke() ?: 0
+        cells.maxHeight =
+            if (limit <= 0) {
+                Int.MAX_VALUE
+            } else {
+                val under = footer?.let {
+                    it.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                    it.measuredHeight + ((it.layoutParams as? MarginLayoutParams)?.topMargin ?: 0)
+                } ?: 0
+                limit - under
+            }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     fun pageOf(index: Int): Int = (index / perPage).coerceIn(0, max(0, pages - 1))
@@ -162,6 +206,19 @@ internal class PartPager(
             }
             return swiping || ev.actionMasked == MotionEvent.ACTION_DOWN
         }
+    }
+}
+
+/** A ScrollView that knows how tall its window is while its content is measured, so content can fit one screen. */
+internal class FitScroll(context: Context) : android.widget.ScrollView(context) {
+    var viewport = 0
+        private set
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+            viewport = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 }
 
@@ -302,8 +359,9 @@ internal class MovePad(context: Context, private val onChange: (direction: Int) 
 
 /**
  * Round colour swatches, the picked one ringed, in as many rows as the room allows: a grid when they
- * all fit (rows evenly filled - six in four columns are two rows of three), otherwise the rows that
- * fit, sliding sideways, faded at the cut edge and turned to keep the picked colour in view.
+ * all fit (rows evenly filled - six in four columns are two rows of three). When they nearly fit,
+ * they shrink a little until they do; only when even that's not enough do the rows that fit slide
+ * sideways, faded at the cut edge and turned to keep the picked colour in view.
  */
 internal class Swatches(
     context: Context,
@@ -313,13 +371,15 @@ internal class Swatches(
     names: List<String>? = null,
 ) : HorizontalScrollView(context) {
     private val dots = ArrayList<FrameLayout>()
-    private val size = Lx.dp(context, 34f)
-    private val gap = Lx.dp(context, 8f)
+    private val fullSize = Lx.dp(context, 34f)
+    private val leastSize = Lx.dp(context, 26f)
+    private var size = fullSize
+    private var gap = gapFor(fullSize)
     private val grid = Grid()
     private var revealed = -1
 
-    /** One row's height: the least room they need. */
-    val rowHeight: Int get() = size
+    /** One row's height at full size: the room they ask for. */
+    val rowHeight: Int get() = fullSize
 
     init {
         isHorizontalScrollBarEnabled = false
@@ -345,20 +405,55 @@ internal class Swatches(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val n = palette.size
-        val across =
-            if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) n
-            else max(1, (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight + gap) / (size + gap))
-        val down =
-            if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) n
-            else max(1, (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom + gap) / (size + gap))
-        val rows = if (n <= across * down) (n + across - 1) / across else down
+        val room = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE / 4 else MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        val tall = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE / 4 else MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+        // The biggest swatches (full size down to the least) at which every colour fits - or, if
+        // those leave a row short (3 + 3 + 2), a little smaller ones that fill every row (4 + 4).
+        var pick = -1
+        var rows = 1
+        var s = fullSize
+        while (s >= leastSize) {
+            val need = rowsAt(s, n, room, tall)
+            if (need > 0) {
+                if (pick < 0) {
+                    pick = s
+                    rows = need
+                    if (n % need == 0) break
+                } else if (n % need == 0) {
+                    pick = s
+                    rows = need
+                    break
+                }
+                if (s < pick * 85 / 100) break
+            }
+            s--
+        }
+        if (pick < 0) {
+            // They don't fit even small: full size, in the rows there's room for, sliding.
+            pick = fullSize
+            rows = max(1, (tall + gapFor(fullSize)) / (fullSize + gapFor(fullSize))).coerceAtMost(n)
+        }
         val perRow = (n + rows - 1) / rows
-        if (perRow != grid.perRow) {
+        if (perRow != grid.perRow || pick != size) {
             grid.perRow = perRow
+            size = pick
+            gap = gapFor(pick)
             revealed = -1
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
+
+    /** How many rows all [n] take at size [s] in [room] x [tall]: 0 if they don't fit. */
+    private fun rowsAt(s: Int, n: Int, room: Int, tall: Int): Int {
+        val g = gapFor(s)
+        val across = max(1, (room + g) / (s + g))
+        val down = max(1, (tall + g) / (s + g))
+        val need = (n + across - 1) / across
+        return if (need <= down) need else 0
+    }
+
+    /** The space between swatches, in step with their size. */
+    private fun gapFor(s: Int): Int = (s * 8 + 17) / 34
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)

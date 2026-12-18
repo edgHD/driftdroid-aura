@@ -55,6 +55,10 @@ internal data class MiiLook(
     val girl: Boolean = false,
     /** Marked as a favourite: red trousers. */
     val favoriteMii: Boolean = false,
+    /** [EYES_OPEN], or shut for a blink ([EYES_BLINK]) or a happy moment ([EYES_HAPPY]). */
+    val eyes: Int = EYES_OPEN,
+    /** How far the arms are raised for a moment: 0 hanging at the Wii's angle, 1 up in a cheer. */
+    val arms: Float = 0f,
     val parts: Int = ALL,
 ) {
     fun has(part: Int): Boolean = parts and part != 0
@@ -67,7 +71,7 @@ internal data class MiiLook(
         get() = listOf(
             parts and MASK_PARTS,
             browType, browColor, browScale, browRotate, browX, browY,
-            eyeType, eyeColor, eyeScale, eyeRotate, eyeX, eyeY,
+            eyeType, eyeColor, eyeScale, eyeRotate, eyeX, eyeY, eyes,
             mouthType, mouthColor, mouthScale, mouthY,
             mustache, beardColor, mustacheScale, mustacheY,
             mole, moleScale, moleX, moleY,
@@ -87,6 +91,14 @@ internal data class MiiLook(
         const val ALL = 1023
         const val NONE = 0
         const val MASK_PARTS = BROWS or EYES or MOUTH or MUSTACHE or MOLE
+
+        const val EYES_OPEN = 0
+
+        /** Lids down: a soft line curving down, as in a blink. */
+        const val EYES_BLINK = 1
+
+        /** Shut tight with joy: arches, like a smile turned up. */
+        const val EYES_HAPPY = 2
 
         fun of(m: Mii, parts: Int = ALL): MiiLook =
             MiiLook(

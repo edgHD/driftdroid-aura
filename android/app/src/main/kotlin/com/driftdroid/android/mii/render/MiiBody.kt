@@ -39,8 +39,8 @@ internal object MiiBody {
      * build (head-unit equivalents of their pixels): height stretches legs and body alike, weight
      * widens the body and thickens the limbs.
      */
-    class Frame(val girl: Boolean, height: Int, weight: Int) {
-        constructor(look: MiiLook) : this(look.girl, look.height, look.weight)
+    class Frame(val girl: Boolean, height: Int, weight: Int, arms: Float = 0f) {
+        constructor(look: MiiLook) : this(look.girl, look.height, look.weight, look.arms)
 
         val t = tall(height)
         val wd = wide(weight)
@@ -83,7 +83,18 @@ internal object MiiBody {
             // further if the hand would sink into a wide body.
             val y = crotch + 6f * t
             val x = maxOf(shoulder[0] + (if (girl) 22.6f else 21.6f) * t, halfWidthAt(y) + handR + 1.5f)
-            hand = floatArrayOf(x, y, 1f)
+            if (arms <= 0f) {
+                hand = floatArrayOf(x, y, 1f)
+            } else {
+                // Raised: the arm swings up about the shoulder, out to the side, to a cheer a
+                // little above level - clear of the head and its hair - and a touch forward.
+                val dx = x - shoulder[0]
+                val dy = y - shoulder[1]
+                val a = Math.toRadians((RAISE * arms.coerceAtMost(1f)).toDouble())
+                val c = cos(a).toFloat()
+                val s = sin(a).toFloat()
+                hand = floatArrayOf(shoulder[0] + c * dx - s * dy, shoulder[1] + s * dx + c * dy, 1f + 3f * arms)
+            }
         }
 
         /** How far the shirt (or trousers) reaches either side at height [y]. */
@@ -95,6 +106,9 @@ internal object MiiBody {
                 else -> chest
             }
     }
+
+    /** How far up raised arms swing, in degrees: from the Wii's hanging angle to about 30 above level. */
+    private const val RAISE = 88f
 
     /** Where the head's base sits for this build. */
     fun neck(look: MiiLook): Float = Frame(look).chin

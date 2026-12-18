@@ -50,7 +50,7 @@ internal class MiiRenderer(val res: RflResources) {
      * The whole Mii standing, [width] x [height]. The camera stays put whatever the build, so a
      * taller or heavier Mii really does fill more of the picture.
      */
-    fun body(look: MiiLook, width: Int, height: Int, yaw: Float = 0f, ss: Int = 2): IntArray {
+    fun body(look: MiiLook, width: Int, height: Int, yaw: Float = 0f, ss: Int = 2, layers: Int = WHOLE): IntArray {
         val head = MiiHead.build(res, look, mask(look, 256))
         val r = Raster(width, height, ss)
         lights(r)
@@ -62,7 +62,7 @@ internal class MiiRenderer(val res: RflResources) {
         val center = floatArrayOf(0f, top / 2f - 2f, 0f)
         // From a little above, as the Wii shows them: the tops of the shoes and the shadow show.
         r.lookAt(floatArrayOf(0f, center[1] + 130f, distance), center, fov(halfY, distance))
-        drawWhole(r, head, look, yaw)
+        drawWhole(r, head, look, yaw, layers)
         return r.pixels()
     }
 
@@ -83,10 +83,18 @@ internal class MiiRenderer(val res: RflResources) {
         return r.pixels()
     }
 
-    /** The body, with the head on it, turned [yaw] degrees about the Mii's middle. */
-    private fun drawWhole(r: Raster, head: MiiHead, look: MiiLook, yaw: Float) {
+    /**
+     * The body, with the head on it, turned [yaw] degrees about the Mii's middle. [layers] can
+     * leave out the shadow on the floor, or draw it alone (so a jump can leave it behind).
+     */
+    private fun drawWhole(r: Raster, head: MiiHead, look: MiiLook, yaw: Float, layers: Int = WHOLE) {
         val turn = about(floatArrayOf(0f, 0f, 0f), yaw, 0f)
-        for ((mesh, mat) in MiiBody.build(look)) r.draw(mesh, mat, turn)
+        for ((mesh, mat) in MiiBody.build(look)) {
+            val shadow = mat.kind == Material.SHADOW
+            if ((shadow && layers == FIGURE) || (!shadow && layers == SHADOW)) continue
+            r.draw(mesh, mat, turn)
+        }
+        if (layers == SHADOW) return
         val place = Raster.then(Raster.place(t = floatArrayOf(0f, MiiBody.neck(look), 1.5f)), turn)
         head.drawInto(r, place)
     }
@@ -143,6 +151,11 @@ internal class MiiRenderer(val res: RflResources) {
     }
 
     companion object {
+        /** What [body] draws: all of it, the Mii without its shadow, or the shadow alone. */
+        const val WHOLE = 0
+        const val FIGURE = 1
+        const val SHADOW = 2
+
         /** The hairstyle with no hair: its scalp rounds off the top of the head. */
         private const val BALD = 30
 

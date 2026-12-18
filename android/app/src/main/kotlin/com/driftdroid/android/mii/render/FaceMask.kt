@@ -6,6 +6,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * The face texture a Mii wears over its head: eyebrows, eyes, mouth, mustache and mole painted
@@ -33,6 +34,17 @@ internal object FaceMask {
     private const val MUSTACHE_H = 576f / 64f
     private const val MOLE_X = 17.766165f
     private const val MOLE_Y = 17.95986f
+
+    /** A shut eye's line: nearly black, like the outline of an open one. */
+    private const val SHUT_EYE = 0xFF141010.toInt()
+
+    // A shut eye in the eye quad's own units (width and height 1): how wide the line runs, where
+    // it sits, how far it bends and how thick it is.
+    private const val SHUT_SPAN = 0.30f
+    private const val SHUT_Y = 0.06f
+    private const val SHUT_BLINK_BEND = 0.08f
+    private const val SHUT_HAPPY_BEND = 0.20f
+    private const val SHUT_THICK = 0.085f
 
     private val EYE_ROT_OFFSET = intArrayOf(
         29, 28, 28, 28, 29, 28, 28, 28, 29, 28, 28, 28, 28, 29, 29, 28, 28,
@@ -112,7 +124,14 @@ internal object FaceMask {
             c.part(tex, (32f - browX) * unit, browY * unit, browW * unit, browH * unit, browA, RIGHT, FLAT, color)
             c.part(tex, (32f + browX) * unit, browY * unit, browW * unit, browH * unit, 360f - browA, LEFT, FLAT, color)
         }
-        if (look.has(MiiLook.EYES)) {
+        if (look.has(MiiLook.EYES) && look.eyes != MiiLook.EYES_OPEN) {
+            // Shut: a line where each eye was, turned and sized as the eye is.
+            val happy = look.eyes == MiiLook.EYES_HAPPY
+            for ((side, angle) in listOf(RIGHT to eyeA, LEFT to 360f - eyeA)) {
+                val anchor = if (side == RIGHT) 32f - eyeX else 32f + eyeX
+                c.shut(anchor * unit, eyeY * unit, eyeW * unit, eyeH * unit, angle, side, happy, SHUT_EYE)
+            }
+        } else if (look.has(MiiLook.EYES)) {
             val tex = res.texture(Archive.EYE, look.eyeType)
             // Two eye shapes have coloured whites: orange (9) and cyan (20).
             val white = when (look.eyeType) {
@@ -231,6 +250,68 @@ internal object FaceMask {
                     a2[i] = ta * (1f - d2) + d2
                 }
             }
+        }
+
+        /**
+         * A shut eye in the eye quad that [part] would fill with ([x], [y], [w], [h], [angle],
+         * [origin]): a curved line across its middle, bent up into an arch when [happy], down a
+         * little otherwise. Painted under what's there, like a part.
+         */
+        fun shut(x: Float, y: Float, w: Float, h: Float, angle: Float, origin: Int, happy: Boolean, color: Int) {
+            if (w <= 0f || h <= 0f) return
+            val centre = if (origin == RIGHT) -0.5f else 0.5f
+            val rad = Math.toRadians(angle.toDouble())
+            val cs = cos(rad).toFloat()
+            val sn = sin(rad).toFloat()
+            val n = 17
+            val px = FloatArray(n)
+            val py = FloatArray(n)
+            for (k in 0 until n) {
+                val t = k * 2f / (n - 1) - 1f
+                val lx = centre + t * SHUT_SPAN
+                // y runs down: an arch rises in the middle, a blink sags.
+                val ly = SHUT_Y + (1f - t * t) * (if (happy) -SHUT_HAPPY_BEND else SHUT_BLINK_BEND)
+                px[k] = x + SCALE_X * (cs * w * lx - sn * h * ly)
+                py[k] = y + SCALE_Y * (sn * w * lx + cs * h * ly)
+            }
+            val half = SHUT_THICK * h / 2f
+            val x0 = floor((px.min() - half - 1f)).toInt().coerceAtLeast(0)
+            val x1 = floor((px.max() + half + 1f)).toInt().coerceAtMost(size - 1)
+            val y0 = floor((py.min() - half - 1f)).toInt().coerceAtLeast(0)
+            val y1 = floor((py.max() + half + 1f)).toInt().coerceAtMost(size - 1)
+            val cr = ((color ushr 16) and 0xFF) / 255f
+            val cg = ((color ushr 8) and 0xFF) / 255f
+            val cb = (color and 0xFF) / 255f
+            for (qy in y0..y1) {
+                for (qx in x0..x1) {
+                    val cx = qx + 0.5f
+                    val cy = qy + 0.5f
+                    var best = Float.MAX_VALUE
+                    for (k in 0 until n - 1) best = min(best, segment(cx, cy, px[k], py[k], px[k + 1], py[k + 1]))
+                    // Round-ended, with a one-pixel soft edge.
+                    val ta = (half + 0.5f - sqrt(best)).coerceIn(0f, 1f)
+                    if (ta <= 0f) continue
+                    val i = qy * size + qx
+                    val d1 = a1[i]
+                    r[i] = cr * (1f - d1) + r[i] * d1
+                    g[i] = cg * (1f - d1) + g[i] * d1
+                    b[i] = cb * (1f - d1) + b[i] * d1
+                    a1[i] = ta * (1f - d1) + d1 * d1
+                    val d2 = a2[i]
+                    a2[i] = ta * (1f - d2) + d2
+                }
+            }
+        }
+
+        /** Squared distance from ([x], [y]) to the segment ([ax], [ay])-([bx], [by]). */
+        private fun segment(x: Float, y: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+            val dx = bx - ax
+            val dy = by - ay
+            val len = dx * dx + dy * dy
+            val t = if (len == 0f) 0f else (((x - ax) * dx + (y - ay) * dy) / len).coerceIn(0f, 1f)
+            val ex = ax + t * dx - x
+            val ey = ay + t * dy - y
+            return ex * ex + ey * ey
         }
 
         fun finish(): GxTexture {

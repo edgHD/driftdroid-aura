@@ -14,6 +14,7 @@ import com.driftdroid.android.mii.render.RflShape
 import com.driftdroid.android.mii.render.U8
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -161,6 +162,35 @@ class MiiRenderTest {
     }
 
     @Test
+    fun shutEyesAndShadowLayers() {
+        val res = library()
+        assumeTrue(res != null)
+        val renderer = MiiRenderer(res!!)
+        val look = MiiLook.of(Mii.blank())
+        fun inked(px: IntArray) = px.count { (it ushr 24) > 128 }
+        val open = renderer.mask(look, 128).texels
+        val blink = renderer.mask(look.copy(eyes = MiiLook.EYES_BLINK), 128).texels
+        val happy = renderer.mask(look.copy(eyes = MiiLook.EYES_HAPPY), 128).texels
+        assertFalse(open.contentEquals(blink))
+        assertFalse(blink.contentEquals(happy))
+        // A line instead of a whole eye: less of the face painted, but still something.
+        assertTrue(inked(blink) in 1 until inked(open))
+        assertTrue(inked(happy) in 1 until inked(open))
+
+        val w = 120
+        val h = 180
+        fun seen(px: IntArray) = px.count { (it ushr 24) > 0 }
+        val whole = renderer.body(look, w, h, ss = 1)
+        val figure = renderer.body(look, w, h, ss = 1, layers = MiiRenderer.FIGURE)
+        val shadow = renderer.body(look, w, h, ss = 1, layers = MiiRenderer.SHADOW)
+        assertTrue(seen(shadow) > 0)
+        assertTrue(seen(figure) < seen(whole))
+        // The shadow lies on the floor: all of it in the bottom fifth.
+        val top = shadow.indices.first { (shadow[it] ushr 24) > 0 } / w
+        assertTrue("shadow starts at row $top of $h", top > h * 4 / 5)
+    }
+
+    @Test
     fun rendersPictures() {
         val res = library()
         val out = outDir()
@@ -234,6 +264,16 @@ class MiiRenderTest {
         contactSheet(File(out, "pair-large.png"), 2, 2, 420, 640) { renderer.body((if (it == 0) plain else girl).copy(favorite = 0), 420, 640) }
         // Marked as a favourite: red trousers and shoes.
         contactSheet(File(out, "pair-favorite.png"), 2, 2, 200, 300) { renderer.body((if (it == 0) plain else girl).copy(favoriteMii = true), 200, 300) }
+        // Shut eyes, for the editor's blink and its happy jump on saving: blinks on top, joy below.
+        val them = listOf(plain, base, girl.copy(eyeType = 7))
+        contactSheet(File(out, "sheet-eyes-shut.png"), 3, 6, 220, 270) {
+            renderer.bust(them[it % 3].copy(eyes = if (it < 3) MiiLook.EYES_BLINK else MiiLook.EYES_HAPPY), 220, 270)
+        }
+        // The hop after saving: arms hanging, halfway and up, on a boy, a girl and the biggest build.
+        val hoppers = listOf(plain, girl, plain.copy(height = 127, weight = 127))
+        contactSheet(File(out, "sheet-arms.png"), 3, 9, 200, 300) {
+            renderer.body(hoppers[it / 3].copy(eyes = MiiLook.EYES_HAPPY, arms = (it % 3) / 2f), 200, 300)
+        }
         contactSheet(File(out, "sheet-bust.png"), 4, 4, 220, 270) {
             val who = if (it % 2 == 0) plain else girl
             renderer.bust(who.copy(weight = if (it < 2) 64 else 127), 220, 270, yaw = if (it == 3) 30f else 0f)

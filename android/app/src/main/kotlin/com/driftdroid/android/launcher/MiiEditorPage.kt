@@ -54,6 +54,8 @@ internal class MiiEditorPage(
     private val mii: Mii = original?.copy() ?: Mii.blank()
     private var dirty = false
     private var saving = false
+    private var celebrating = false
+    private var closed = false
 
     /** Drawn here from the game's files; without them, the online picture or a simple drawing. */
     private var local = LocalMii.available(context)
@@ -79,7 +81,7 @@ internal class MiiEditorPage(
 
     /** The open tab's colours, kept by the Mii rather than with the parts. */
     private lateinit var colorBox: LinearLayout
-    private lateinit var scroll: ScrollView
+    private lateinit var scroll: FitScroll
     private lateinit var tabStrip: TabStrip
 
     /** What the open tab needs brought up to date after any change: pictures and swatches. */
@@ -160,7 +162,7 @@ internal class MiiEditorPage(
         }
         controls = Lx.vbox(context)
         controls.setPadding(gutter, dp(4f), gutter, dp(32f))
-        scroll = ScrollView(context)
+        scroll = FitScroll(context)
         scroll.addView(controls, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         colorBox = Lx.vbox(context)
         colorBox.visibility = View.GONE
@@ -224,13 +226,21 @@ internal class MiiEditorPage(
         return true
     }
 
-    override fun onShow() = sounds.show()
+    override fun onShow() {
+        sounds.show()
+        if (::preview.isInitialized) preview.idle = true
+    }
 
-    override fun onHide() = sounds.hide()
+    override fun onHide() {
+        sounds.hide()
+        if (::preview.isInitialized) preview.idle = false
+    }
 
     override fun onClose() {
+        closed = true
         pad.stop()
         sounds.release()
+        if (::preview.isInitialized) preview.idle = false
     }
 
     override fun onDataChanged(what: Data) {
@@ -335,9 +345,10 @@ internal class MiiEditorPage(
         with: (MiiLook, Int) -> MiiLook,
     ) {
         section(label)
+        val title = controls.getChildAt(controls.childCount - 1)
         val pager =
             PartPager(
-                context, count, columns, rows,
+                context, count, columns, rowsThatFit(title, count),
                 make = { i ->
                     val none = noneFirst && i == 0
                     RenderTile(context, if (none) T("None") else null).apply {
@@ -363,7 +374,34 @@ internal class MiiEditorPage(
             )
         pager.goTo(pager.pageOf(get()))
         syncers += { pager.refresh() }
+        // A whole page and its arrows on one screen with the title above: the tiles shrink to fit.
+        pager.maxHeight = {
+            val lp = title.layoutParams as ViewGroup.MarginLayoutParams
+            scroll.viewport - controls.paddingTop - (lp.topMargin + title.measuredHeight + lp.bottomMargin) - dp(10f)
+        }
         controls.addView(pager)
+    }
+
+    /**
+     * How many rows of a picker's choices to show at once: all [rows] if they fit on one screen
+     * under [title], with the page arrows, at no less than three quarters of their full size;
+     * otherwise fewer, bigger ones (and more pages).
+     */
+    private fun rowsThatFit(title: View, count: Int): Int {
+        val viewport = scroll.viewport
+        val width = controls.width - controls.paddingLeft - controls.paddingRight
+        if (viewport <= 0 || width <= 0) return rows
+        title.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val lp = title.layoutParams as ViewGroup.MarginLayoutParams
+        val footer = if (count > columns * rows) dp(PartPager.FOOTER) else 0
+        val room = viewport - controls.paddingTop - (lp.topMargin + title.measuredHeight + lp.bottomMargin) - footer - dp(10f)
+        val gap = dp(8f)
+        val full = (width - gap * (columns - 1)) / columns
+        val most = minOf(rows, (count + columns - 1) / columns)
+        for (r in most downTo 2) {
+            if ((room - gap * (r - 1)) / r >= full * 3 / 4) return r
+        }
+        return if (most >= 2 && (room - gap) / 2 >= dp(PartPager.LEAST_CELL)) 2 else 1
     }
 
     /** A part's colours, by the Mii: under it on a phone held upright, under the move pad otherwise. */
@@ -763,7 +801,7 @@ internal class MiiEditorPage(
     // --- Saving ---
 
     private fun save() {
-        if (saving) return
+        if (saving || celebrating) return
         if (mii.name.isBlank()) {
             host.toast(T("Give the Mii a name first."), Lx.Tone.INFO)
             tabStrip.select(0)
@@ -773,6 +811,8 @@ internal class MiiEditorPage(
         host.guardGameRunning {
             saving = true
             refreshHeader()
+            // The hop that follows a save is drawn while the save is written.
+            if (local) preview.prepareJoy()
             val result = mii.copy()
             host.work({ write(result) }) { outcome ->
                 saving = false
@@ -783,7 +823,13 @@ internal class MiiEditorPage(
                         host.toast(T("%s saved.").format(result.displayName), Lx.Tone.PRIMARY)
                         host.broadcast(Data.MIIS)
                         host.broadcast(Data.SAVES)
-                        host.back(force = true)
+                        if (local) {
+                            // A hop for joy, eyes shut and arms up, then back to the list.
+                            celebrating = true
+                            preview.celebrate { if (!closed) host.back(force = true) }
+                        } else {
+                            host.back(force = true)
+                        }
                     },
                     onFailure = {
                         refreshHeader()
