@@ -1,7 +1,5 @@
 package com.driftdroid.android.launcher
 
-import android.os.Handler
-import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -14,31 +12,32 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.driftdroid.android.ModePickerActivity
 import com.driftdroid.android.T
-import com.driftdroid.android.mii.BodyFigure
-import com.driftdroid.android.mii.FocusImageView
 import com.driftdroid.android.mii.Mii
 import com.driftdroid.android.mii.MiiDatabase
 import com.driftdroid.android.mii.MiiImages
 import com.driftdroid.android.mii.MiiStudio
-import com.driftdroid.android.mii.PartFocus
-import com.driftdroid.android.mii.PartTile
+import com.driftdroid.android.mii.render.LocalMii
+import com.driftdroid.android.mii.render.MiiLook
+import com.driftdroid.android.mii.render.MiiRenderView
+import com.driftdroid.android.mii.render.MiiRenderer.Focus
+import com.driftdroid.android.mii.render.RenderTile
+import com.driftdroid.android.mii.render.RflColors
 import com.driftdroid.android.profile.SaveFile
 import com.driftdroid.android.ui.DriftSheet
-import com.driftdroid.android.ui.GridBox
 import com.driftdroid.android.ui.Icon
-import com.driftdroid.android.ui.IconDrawable
 import com.driftdroid.android.ui.Lx
-import com.driftdroid.android.ui.RemoteImages
 import com.driftdroid.android.ui.TabStrip
 import java.io.IOException
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.random.Random
-import kotlin.reflect.KMutableProperty1
 
 /**
- * Edits one Mii, or makes a new one: every part of the Wii Mii format, grouped like the Mii
- * Channel's own tabs, with a live picture. Each part is picked from pictures of this Mii wearing
- * it - zoomed onto the eyes for eyes, the mouth for mouths - and height and weight show on a full
- * body and on a figure measured against an average Mii. Saving writes that one slot of the Mii
+ * Edits one Mii, or makes a new one. The Mii stays in view - on top on a phone held upright, on
+ * the left otherwise - drawn on this device from the game's own parts, and redrawn the moment
+ * anything changes; drag it to turn it. Each tab picks a part from pictures of that part alone on a
+ * blank head, a page at a time, with its colours under it. The move pad beside the Mii (and the
+ * sliders under the parts) moves, sizes and tilts the part. Saving writes that one slot of the Mii
  * file back (with a backup), and renames any license that races as this Mii.
  */
 internal class MiiEditorPage(
@@ -49,8 +48,9 @@ internal class MiiEditorPage(
     private val mii: Mii = original?.copy() ?: Mii.blank()
     private var dirty = false
     private var saving = false
-    private val handler = Handler(Looper.getMainLooper())
-    private val repaint = Runnable { repaint() }
+
+    /** Drawn here from the game's files; without them, the online picture or a simple drawing. */
+    private var local = LocalMii.available(context)
 
     override val title: String get() = if (original == null) T("New Mii") else T("Edit %s").format(original.displayName)
     override val subtitle: String
@@ -61,38 +61,60 @@ internal class MiiEditorPage(
             else -> T("Not saved yet")
         }
 
-    private lateinit var preview: ImageView
+    private lateinit var preview: MiiRenderView
+    private lateinit var fallback: ImageView
     private lateinit var nameView: TextView
     private lateinit var creatorView: TextView
+    private lateinit var pad: MovePad
+    private lateinit var padHint: TextView
     private lateinit var controls: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var tabStrip: TabStrip
 
-    /** What the open tab needs redrawn after a change: its part pictures, the body views. */
-    private val refreshers = ArrayList<() -> Unit>()
+    /** What the open tab needs brought up to date after any change: pictures, sliders, swatches. */
+    private val syncers = ArrayList<() -> Unit>()
+    private var padAxes = 0
 
-    private val tabs: List<Pair<String, () -> Unit>> =
+    private class Tab(val label: String, val body: Boolean = false, val build: () -> Unit)
+
+    private val tabs: List<Tab> =
         listOf(
-            T("Info") to ::infoTab,
-            T("Body") to ::bodyTab,
-            T("Face") to ::faceTab,
-            T("Hair") to ::hairTab,
-            T("Eyebrows") to ::browTab,
-            T("Eyes") to ::eyeTab,
-            T("Nose") to ::noseTab,
-            T("Mouth") to ::mouthTab,
-            T("Glasses") to ::glassesTab,
-            T("Facial hair") to ::facialHairTab,
-            T("Mole") to ::moleTab,
+            Tab(T("Info")) { infoTab() },
+            Tab(T("Body"), body = true) { bodyTab() },
+            Tab(T("Face")) { faceTab() },
+            Tab(T("Hair")) { hairTab() },
+            Tab(T("Eyebrows")) { browTab() },
+            Tab(T("Eyes")) { eyeTab() },
+            Tab(T("Nose")) { noseTab() },
+            Tab(T("Mouth")) { mouthTab() },
+            Tab(T("Glasses")) { glassesTab() },
+            Tab(T("Facial hair")) { facialHairTab() },
+            Tab(T("Mole")) { moleTab() },
         )
+
+    // Set in build() from the screen: the picker's grid and the size its pictures are drawn at.
+    private var columns = 4
+    private var rows = 3
+    private var tilePx = 200
 
     override fun actions(): List<View> = listOf(Lx.button(context, "Save", Lx.Tone.PRIMARY, Icon.CHECK, compact = true) { save() })
 
     override fun build(): View {
-        preview = ImageView(context)
-        nameView = Lx.display(context, "", if (compact) 22f else 24f)
+        val config = context.resources.configuration
+        val density = context.resources.displayMetrics.density
+        val stage = FrameLayout(context)
+        stage.background = Lx.rounded(context, Lx.SURFACE, 12f)
+        preview = MiiRenderView(context)
+        preview.onUnavailable = { useFallback() }
+        fallback = ImageView(context)
+        fallback.visibility = View.GONE
+        stage.addView(fallback, FrameLayout.LayoutParams(-1, -1).apply { setMargins(dp(12f), dp(12f), dp(12f), dp(12f)) })
+        stage.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        nameView = Lx.display(context, "", if (compact) 20f else 22f)
         creatorView = Lx.caption(context, "", Lx.MUTED, 1)
-        tabStrip = TabStrip(context, tabs.map { it.first }, fill = false) { selectTab(it) }
+        pad = MovePad(context) { changed() }
+        padHint = Lx.caption(context, T("Drag the Mii to turn it. Double-tap to face it forwards."), Lx.FAINT, 4)
+        tabStrip = TabStrip(context, tabs.map { it.label }, fill = false) { selectTab(it) }
         controls = Lx.vbox(context)
         controls.setPadding(gutter, dp(4f), gutter, dp(32f))
         scroll = ScrollView(context)
@@ -100,41 +122,53 @@ internal class MiiEditorPage(
 
         val root: View
         if (compact) {
-            // Phone: the Mii stays in view at the top while the parts scroll under it.
+            // Upright phone: the Mii on top with the move pad beside it; the parts scroll under them.
+            columns = 4
+            rows = 3
             val column = Lx.vbox(context)
-            val head = Lx.hbox(context)
-            head.setPadding(gutter, 0, gutter, dp(8f))
-            preview.background = Lx.rounded(context, Lx.SURFACE, 8f)
-            head.addView(preview, Lx.lp(context, 108f, 108f))
-            val names = Lx.vbox(context)
-            names.addView(nameView)
-            names.addView(creatorView, Lx.lp(context, top = 4f))
-            names.addView(Lx.caption(context, T("Tap a picture to pick that part"), Lx.FAINT, 2), Lx.lp(context, top = 10f))
-            head.addView(names, Lx.lp(context, 0f, -2f, 1f, start = 16f))
-            column.addView(head)
+            val top = Lx.hbox(context, Gravity.TOP)
+            top.setPadding(gutter, 0, gutter, dp(10f))
+            top.addView(stage, Lx.lp(context, 0f, 232f, 1.1f))
+            val side = Lx.vbox(context)
+            side.addView(nameView)
+            side.addView(creatorView, Lx.lp(context, top = 2f, bottom = 10f))
+            side.addView(pad)
+            side.addView(padHint, Lx.lp(context, top = 6f))
+            top.addView(side, Lx.lp(context, 0f, -2f, 1f, start = 12f))
+            column.addView(top)
             column.addView(tabStrip.view, Lx.lp(context).apply { marginStart = dp(4f) })
             column.addView(Lx.divider(context))
             column.addView(scroll, Lx.lp(context, -1f, 0f, 1f))
             root = column
+            tilePx = min(256, ((config.screenWidthDp - 40f) / columns * density).toInt())
         } else {
+            // Sideways or a big screen: the Mii on the left, the move pad beside it, the parts on the right.
+            val stageDp = min(300, max(180, config.screenHeightDp - 140)).toFloat()
             val row = Lx.hbox(context, Gravity.TOP)
-            val left = Lx.panel(context, 18f)
-            left.gravity = Gravity.CENTER_HORIZONTAL
-            left.addView(preview, Lx.lp(context, 190f, 190f))
-            left.addView(nameView.apply { gravity = Gravity.CENTER }, Lx.lp(context, -2f, -2f, top = 12f))
-            left.addView(creatorView, Lx.lp(context, -2f, -2f, top = 4f))
-            left.addView(Lx.caption(context, T("Tap a picture to pick that part"), Lx.FAINT, 2).apply { gravity = Gravity.CENTER }, Lx.lp(context, -2f, -2f, top = 14f))
-            row.addView(ScrollView(context).apply { addView(left) }, Lx.lp(context, 250f, -2f, start = 24f, end = 4f))
+            val left = Lx.vbox(context)
+            left.addView(stage, Lx.lp(context, stageDp, stageDp))
+            left.addView(nameView.apply { gravity = Gravity.CENTER }, Lx.lp(context, -1f, -2f, top = 10f))
+            left.addView(creatorView.apply { gravity = Gravity.CENTER }, Lx.lp(context, -1f, -2f, top = 2f, bottom = 16f))
+            row.addView(ScrollView(context).apply { addView(left) }, Lx.lp(context, stageDp, -1f, start = 20f))
+            val side = Lx.vbox(context)
+            side.addView(pad)
+            side.addView(padHint, Lx.lp(context, top = 6f))
+            row.addView(ScrollView(context).apply { addView(side) }, Lx.lp(context, 176f, -1f, start = 14f))
             val right = Lx.vbox(context)
-            right.addView(tabStrip.view, Lx.lp(context).apply { marginStart = dp(10f) })
+            right.addView(tabStrip.view, Lx.lp(context).apply { marginStart = dp(4f) })
             right.addView(Lx.divider(context))
             right.addView(scroll, Lx.lp(context, -1f, 0f, 1f))
-            row.addView(right, Lx.lp(context, 0f, -1f, 1f))
+            row.addView(right, Lx.lp(context, 0f, -1f, 1f, start = 10f))
             root = row
+            val paneDp = config.screenWidthDp - stageDp - 176f - 90f
+            columns = (paneDp / 96f).toInt().coerceIn(3, 7)
+            rows = if (config.screenHeightDp < 520) 2 else 3
+            tilePx = min(256, (paneDp / columns * density).toInt())
         }
+        if (!local) useFallback()
         selectTab(0)
         tabStrip.select(0)
-        paintPreview()
+        paint()
         return root
     }
 
@@ -144,11 +178,11 @@ internal class MiiEditorPage(
         return true
     }
 
-    override fun onClose() = handler.removeCallbacks(repaint)
+    override fun onClose() = pad.stop()
 
     override fun onDataChanged(what: Data) {
-        // Mii pictures turned on or off in Settings.
-        if (what == Data.MIIS && ::controls.isInitialized) repaint()
+        // Mii pictures turned on or off in Settings: that only matters without the game's files.
+        if (what == Data.MIIS && ::fallback.isInitialized && !local) paintFallback()
     }
 
     private fun leave() {
@@ -162,137 +196,159 @@ internal class MiiEditorPage(
         }
     }
 
+    /** No parts library after all: the online picture (when allowed) or a simple drawing instead. */
+    private fun useFallback() {
+        local = false
+        preview.visibility = View.GONE
+        fallback.visibility = View.VISIBLE
+        paintFallback()
+    }
+
+    private fun paintFallback() = MiiImages.bind(fallback, mii.copy(), MiiStudio.Size.LARGE)
+
     private fun selectTab(index: Int) {
-        refreshers.clear()
+        syncers.clear()
         controls.removeAllViews()
-        tabs[index].second()
+        padAxes = 0
+        pad.set(emptyList())
+        preview.body = tabs[index].body
+        if (!local) {
+            controls.addView(
+                Lx.caption(context, T("Mii pictures are drawn from the game's own files. Import Mario Kart Wii to see your Mii here, and every part as a picture."), Lx.AMBER, 4),
+                Lx.lp(context, top = 14f),
+            )
+        }
+        tabs[index].build()
+        padHint.visibility = if (padAxes == 0) View.VISIBLE else View.GONE
         scroll.scrollTo(0, 0)
     }
 
     private fun changed() {
         dirty = true
-        nameView.text = mii.displayName
         refreshHeader()
-        handler.removeCallbacks(repaint)
-        handler.postDelayed(repaint, 350)
+        paint()
     }
 
-    private fun repaint() {
-        paintPreview()
-        refreshers.forEach { it() }
-    }
-
-    private fun paintPreview() {
+    /** Brings everything on screen up to date with [mii]: the picture first, so it starts drawing. */
+    private fun paint() {
+        if (local) preview.show(MiiLook.of(mii)) else paintFallback()
         nameView.text = mii.displayName
         creatorView.text = mii.creatorName.takeIf { it.isNotBlank() }?.let { T("by %s").format(it) } ?: T("No creator name")
-        MiiImages.bind(preview, mii.copy(), MiiStudio.Size.LARGE)
+        syncers.forEach { it() }
+        pad.sync()
     }
 
     // --- Control builders ---
 
     private fun section(label: String) {
-        controls.addView(Lx.section(context, label), Lx.lp(context, top = if (controls.childCount == 0) 14f else 26f, bottom = 12f))
+        controls.addView(Lx.section(context, label), Lx.lp(context, top = if (controls.childCount == 0) 14f else 24f, bottom = 12f))
     }
 
     /**
-     * A part's shapes as pictures: the Mii wearing each one, cropped to [focus]. [neutral] puts the
-     * part back to its standard size and place in those pictures, so moving a slider doesn't make
-     * every picture download again - the pictures compare shapes; the sliders place them.
+     * The look every part picture starts from: this Mii's colours, skin and face shape, with each
+     * part at a new Mii's size and place. Moving a part doesn't redraw the pictures - they compare
+     * shapes; the pad places them.
      */
-    private fun shapes(
-        label: String,
-        count: Int,
-        prop: KMutableProperty1<Mii, Int>,
-        focus: PartFocus,
-        noneFirst: Boolean = false,
-        neutral: (Mii) -> Unit = {},
-    ) {
-        section(label)
-        val grid = GridBox(context, dp(if (compact) 72f else 84f), dp(8f))
-        val tiles = ArrayList<PartTile>()
-        for (i in 0 until count) {
-            val none = noneFirst && i == 0
-            val tile = PartTile(context, if (none) "—" else (if (noneFirst) i else i + 1).toString(), if (none) T("None") else null)
-            tile.contentDescription = if (none) T("%s: none").format(T(label)) else T("%s %s").format(T(label), if (noneFirst) i else i + 1)
-            tile.setOnClickListener {
-                prop.set(mii, i)
-                tiles.forEachIndexed { j, t -> t.setPicked(j == i) }
-                changed()
-            }
-            tiles += tile
-            grid.addView(tile)
-        }
-        fun paint() {
-            val online = MiiImages.onlineEnabled(context)
-            val base = mii.copy().also(neutral)
-            val current = prop.get(mii)
-            tiles.forEachIndexed { i, tile ->
-                val variant = base.copy()
-                prop.set(variant, i)
-                tile.show(variant, focus, online)
-                tile.setPicked(i == current)
-            }
-        }
-        paint()
-        refreshers += { paint() }
-        controls.addView(grid)
-        if (!MiiImages.onlineEnabled(context)) {
-            controls.addView(
-                Lx.caption(context, T("Turn on Mii pictures in Settings to see each shape instead of its number."), Lx.FAINT, 2),
-                Lx.lp(context, top = 8f),
-            )
-        }
-    }
-
-    private fun colors(label: String, palette: IntArray, prop: KMutableProperty1<Mii, Int>, names: List<String>? = null) {
-        section(label)
-        val grid = GridBox(context, dp(44f), dp(10f))
-        val swatches = ArrayList<FrameLayout>()
-        fun paint() {
-            val current = prop.get(mii)
-            swatches.forEachIndexed { i, s ->
-                val on = i == current
-                s.background = Lx.rounded(context, palette[i], 8f, if (on) Lx.TEXT else Lx.alpha(Lx.TEXT, 0.12f), if (on) 3f else 1f)
-                s.getChildAt(0).visibility = if (on) View.VISIBLE else View.GONE
-            }
-        }
-        palette.forEachIndexed { i, color ->
-            val swatch = FrameLayout(context)
-            val check = ImageView(context)
-            // A dark tick on light colours, a light one on dark colours.
-            val light = android.graphics.Color.luminance(color) > 0.45f
-            check.setImageDrawable(IconDrawable(Icon.CHECK, if (light) Lx.BG else Lx.TEXT))
-            swatch.addView(check, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
-            swatch.contentDescription = names?.getOrNull(i)?.let { T(it) } ?: T("Colour %s").format(i + 1)
-            swatch.setOnClickListener {
-                prop.set(mii, i)
-                paint()
-                changed()
-            }
-            swatches += swatch
-            grid.addView(swatch)
-        }
-        paint()
-        controls.addView(grid)
-    }
-
-    private fun slider(
-        label: String,
-        min: Int,
-        max: Int,
-        prop: KMutableProperty1<Mii, Int>,
-        ends: Pair<String, String>? = null,
-        format: (Int) -> String = { it.toString() },
-        onMove: () -> Unit = {},
-    ) {
-        controls.addView(
-            Lx.slider(context, label, min, max, prop.get(mii), format, ends?.let { T(it.first) to T(it.second) }) {
-                prop.set(mii, it)
-                onMove()
-                changed()
-            },
+    private fun blank(parts: Int): MiiLook {
+        val b = BLANK
+        return MiiLook.of(mii, parts).copy(
+            browScale = b.browScale, browRotate = b.browRotate, browX = b.browX, browY = b.browY,
+            eyeScale = b.eyeScale, eyeRotate = b.eyeRotate, eyeX = b.eyeX, eyeY = b.eyeY,
+            noseScale = b.noseScale, noseY = b.noseY, mouthScale = b.mouthScale, mouthY = b.mouthY,
+            glassScale = b.glassScale, glassY = b.glassY, mustacheScale = b.mustacheScale, mustacheY = b.mustacheY,
+            moleScale = b.moleScale, moleX = b.moleX, moleY = b.moleY,
         )
     }
+
+    /**
+     * A part's shapes, a page at a time: each alone on a blank head ([parts] says which parts are
+     * drawn; [with] puts choice i into the look), seen close up at [focus].
+     */
+    private fun picker(
+        label: String,
+        count: Int,
+        get: () -> Int,
+        set: (Int) -> Unit,
+        parts: Int,
+        focus: Focus,
+        noneFirst: Boolean = false,
+        with: (MiiLook, Int) -> MiiLook,
+    ) {
+        section(label)
+        val pager =
+            PartPager(
+                context, count, columns, rows,
+                make = { i ->
+                    val none = noneFirst && i == 0
+                    RenderTile(context, if (none) T("None") else null).apply {
+                        contentDescription = if (none) T("%s: none").format(T(label)) else T("%s %s").format(T(label), if (noneFirst) i else i + 1)
+                        setOnClickListener {
+                            if (get() != i) {
+                                set(i)
+                                changed()
+                            }
+                        }
+                    }
+                },
+                update = { v, i ->
+                    val tile = v as RenderTile
+                    tile.setPicked(get() == i)
+                    when {
+                        local -> tile.show(with(blank(parts), i), focus, tilePx)
+                        noneFirst && i == 0 -> tile.showNumber("")
+                        else -> tile.showNumber((if (noneFirst) i else i + 1).toString())
+                    }
+                },
+            )
+        pager.goTo(pager.pageOf(get()))
+        syncers += { pager.refresh() }
+        controls.addView(pager)
+    }
+
+    private fun swatches(label: String, palette: IntArray, get: () -> Int, set: (Int) -> Unit, names: List<String>? = null) {
+        section(label)
+        val row = Swatches(context, palette, get, { if (get() != it) { set(it); changed() } }, names)
+        syncers += { row.sync() }
+        controls.addView(row)
+    }
+
+    /** The move pad for this tab, and the same moves as sliders under the parts. */
+    private fun moves(vararg axes: Axis, toggle: MovePad.Toggle? = null) {
+        pad.set(axes.toList(), toggle)
+        padAxes = axes.size
+        if (axes.isEmpty()) return
+        section("Adjust")
+        for (axis in axes) {
+            val s = CompactSlider(context, axis) { changed() }
+            syncers += { s.sync() }
+            controls.addView(s)
+        }
+    }
+
+    private fun axis(
+        label: String,
+        less: Pair<Icon, String>,
+        more: Pair<Icon, String>,
+        min: Int,
+        max: Int,
+        get: () -> Int,
+        set: (Int) -> Unit,
+        step: Int = 1,
+    ) = Axis(label, less.first, less.second, more.first, more.second, min, max, get, set, step)
+
+    // On a Mii a bigger "vertical" number sits lower, so up is one less.
+    private fun upDown(min: Int, max: Int, get: () -> Int, set: (Int) -> Unit) =
+        axis("Up/down", Icon.ARROW_DOWN to "Move down", Icon.ARROW_UP to "Move up", min, max, { max + min - get() }, { set(max + min - it) })
+
+    private fun spacing(min: Int, max: Int, get: () -> Int, set: (Int) -> Unit) =
+        axis("Spacing", Icon.CLOSER to "Closer together", Icon.APART to "Further apart", min, max, get, set)
+
+    private fun size(min: Int, max: Int, get: () -> Int, set: (Int) -> Unit) =
+        axis("Size", Icon.REMOVE to "Smaller", Icon.ADD to "Bigger", min, max, get, set)
+
+    // A bigger angle lifts the outer corners.
+    private fun tilt(min: Int, max: Int, get: () -> Int, set: (Int) -> Unit) =
+        axis("Angle", Icon.ROTATE_LEFT to "Tilt down", Icon.ROTATE_RIGHT to "Tilt up", min, max, get, set)
 
     private fun toggle(label: String, detail: String?, get: () -> Boolean, set: (Boolean) -> Unit) {
         controls.addView(
@@ -340,10 +396,14 @@ internal class MiiEditorPage(
         controls.addView(input)
     }
 
-    // Words for the ends of the placement sliders. On a Mii a bigger "height" number sits lower.
-    private val sizeEnds = "Smaller" to "Bigger"
-    private val upDown = "Higher" to "Lower"
-    private val spacingEnds = "Closer" to "Further apart"
+    private fun slider(label: String, min: Int, max: Int, get: () -> Int, set: (Int) -> Unit, format: (Int) -> String) {
+        controls.addView(
+            Lx.slider(context, label, min, max, get(), format) {
+                set(it)
+                changed()
+            },
+        )
+    }
 
     // --- Tabs ---
 
@@ -351,10 +411,10 @@ internal class MiiEditorPage(
         field("Name", "Up to 10 characters", { mii.name }, { mii.name = it })
         field("Made by", "Creator's name", { mii.creatorName }, { mii.creatorName = it })
         choice("Gender", listOf("Boy", "Girl"), { if (mii.isGirl) 1 else 0 }, { mii.isGirl = it == 1 })
-        colors("Favorite colour", Mii.FAVORITE_COLORS, Mii::favoriteColor, Mii.FAVORITE_COLOR_NAMES)
+        swatches("Favorite colour", RflColors.FAVORITE, { mii.favoriteColor }, { mii.favoriteColor = it }, Mii.FAVORITE_COLOR_NAMES)
         section("Birthday")
-        slider("Month", 0, 12, Mii::birthMonth, format = { if (it == 0) T("Not set") else monthName(it) })
-        slider("Day", 0, 31, Mii::birthDay, format = { if (it == 0) T("Not set") else it.toString() })
+        slider("Month", 0, 12, { mii.birthMonth }, { mii.birthMonth = it }) { if (it == 0) T("Not set") else monthName(it) }
+        slider("Day", 0, 31, { mii.birthDay }, { mii.birthDay = it }) { if (it == 0) T("Not set") else it.toString() }
         section("More")
         toggle("Favorite", "Marked as a favorite in the Mii Channel", { mii.isFavorite }, { mii.isFavorite = it })
         toggle("Allow copying and mingling", "Lets this Mii travel to other consoles", { !mii.mingleOff }, { mii.mingleOff = !it })
@@ -363,117 +423,104 @@ internal class MiiEditorPage(
     private fun monthName(month: Int): String =
         java.text.DateFormatSymbols.getInstance().months.getOrNull(month - 1)?.takeIf { it.isNotBlank() } ?: month.toString()
 
-    /** Height and weight: Nintendo's full-body picture beside a figure measured against an average Mii. */
+    /** Height and weight, on the whole Mii: the picture shows it standing while this tab is open. */
     private fun bodyTab() {
-        section("Build")
-        val panel = Lx.panel(context, 12f)
-        val pictures = Lx.hbox(context, Gravity.BOTTOM)
-        val online = MiiImages.onlineEnabled(context)
-        // The renderer leaves a lot of room around a full body; crop in a little so the Mii reads.
-        val body = FocusImageView(context)
-        body.focus = PartFocus(0.5f, 0.54f, 1.3f)
-        val figure = BodyFigure(context)
-        figure.set(mii)
-        if (online) {
-            val column = Lx.vbox(context)
-            column.gravity = Gravity.CENTER_HORIZONTAL
-            column.addView(body, Lx.lp(context, -1f, 0f, 1f))
-            column.addView(Lx.label(context, "Your Mii"), Lx.lp(context, -2f, -2f, top = 8f))
-            pictures.addView(column, Lx.lp(context, 0f, -1f, 1f, end = 6f))
-        }
-        val figureColumn = Lx.vbox(context)
-        figureColumn.gravity = Gravity.CENTER_HORIZONTAL
-        figureColumn.addView(figure, Lx.lp(context, -1f, 0f, 1f))
-        figureColumn.addView(Lx.label(context, "Against average"), Lx.lp(context, -2f, -2f, top = 8f))
-        pictures.addView(figureColumn, Lx.lp(context, 0f, -1f, 1f, start = if (online) 6f else 0f))
-        panel.addView(pictures, Lx.lp(context, -1f, if (compact) 240f else 280f))
-        controls.addView(panel)
-
-        fun paintBody() {
-            if (online) RemoteImages.bind(body, MiiStudio.imageUrl(mii.copy(), MiiStudio.Size.LARGE, body = true), dp(240f), null)
-        }
-        paintBody()
-        refreshers += { paintBody() }
-
-        slider("Height", 0, 127, Mii::height, "Short" to "Tall") { figure.set(mii) }
-        slider("Weight", 0, 127, Mii::weight, "Slim" to "Heavy") { figure.set(mii) }
+        moves(
+            // 128 settings each: a tap moves 4 (the slider does single steps).
+            axis("Height", Icon.ARROW_DOWN to "Shorter", Icon.ARROW_UP to "Taller", 0, 127, { mii.height }, { mii.height = it }, step = 4),
+            axis("Weight", Icon.CLOSER to "Slimmer", Icon.APART to "Heavier", 0, 127, { mii.weight }, { mii.weight = it }, step = 4),
+        )
         controls.addView(
-            Lx.caption(context, T("The dashed outline is an average Mii (64 and 64). Your Mii's shirt is its favorite colour."), Lx.FAINT, 3),
+            Lx.caption(context, T("64 is average for both. The camera stays put, so a taller Mii stands taller in the picture."), Lx.FAINT, 3),
             Lx.lp(context, top = 6f),
         )
+        swatches("Shirt (favorite colour)", RflColors.FAVORITE, { mii.favoriteColor }, { mii.favoriteColor = it }, Mii.FAVORITE_COLOR_NAMES)
     }
 
     private fun faceTab() {
-        shapes("Face shape", 8, Mii::faceShape, PartFocus(0.5f, 0.56f, 1.15f))
-        colors("Skin tone", Mii.SKIN_COLORS, Mii::skinColor)
-        shapes("Features and makeup", 12, Mii::facialFeature, PartFocus(0.5f, 0.6f, 1.35f), noneFirst = true)
+        picker("Face shape", 8, { mii.faceShape }, { mii.faceShape = it }, MiiLook.NONE, Focus.FACE) { l, i -> l.copy(faceline = i) }
+        swatches("Skin tone", RflColors.SKIN, { mii.skinColor }, { mii.skinColor = it })
+        picker("Features and makeup", 12, { mii.facialFeature }, { mii.facialFeature = it }, MiiLook.FACE_TEX, Focus.FACE, noneFirst = true) { l, i ->
+            l.copy(faceTex = i)
+        }
     }
 
     private fun hairTab() {
-        shapes("Hairstyle", 72, Mii::hairType, PartFocus.WHOLE)
-        colors("Hair colour", Mii.HAIR_COLORS, Mii::hairColor)
-        section("Parting")
-        toggle("Flip hairstyle", "Mirrors the parting", { mii.hairFlipped }, { mii.hairFlipped = it })
+        moves(toggle = MovePad.Toggle(Icon.FLIP, "Flip parting") { mii.hairFlipped = !mii.hairFlipped; changed() })
+        picker("Hairstyle", 72, { mii.hairType }, { mii.hairType = it }, MiiLook.HAIR, Focus.HEAD) { l, i -> l.copy(hair = i) }
+        swatches("Hair colour", RflColors.HAIR, { mii.hairColor }, { mii.hairColor = it })
     }
 
     private fun browTab() {
-        shapes("Eyebrows", 24, Mii::browType, PartFocus(0.5f, 0.45f, 2.8f)) { it.browSize = 4; it.browVertical = 10; it.browSpacing = 2 }
-        colors("Colour", Mii.HAIR_COLORS, Mii::browColor)
-        section("Placement")
-        slider("Size", 0, 8, Mii::browSize, sizeEnds)
-        slider("Angle", 0, 11, Mii::browRotation)
-        slider("Height", 3, 18, Mii::browVertical, upDown)
-        slider("Spacing", 0, 12, Mii::browSpacing, spacingEnds)
+        picker("Eyebrows", 24, { mii.browType }, { mii.browType = it }, MiiLook.BROWS, Focus.BROWS) { l, i -> l.copy(browType = i) }
+        swatches("Colour", RflColors.HAIR, { mii.browColor }, { mii.browColor = it })
+        moves(
+            upDown(3, 18, { mii.browVertical }, { mii.browVertical = it }),
+            spacing(0, 12, { mii.browSpacing }, { mii.browSpacing = it }),
+            size(0, 8, { mii.browSize }, { mii.browSize = it }),
+            tilt(0, 11, { mii.browRotation }, { mii.browRotation = it }),
+        )
     }
 
     private fun eyeTab() {
-        shapes("Eyes", 48, Mii::eyeType, PartFocus(0.5f, 0.505f, 2.8f)) { it.eyeSize = 4; it.eyeVertical = 12; it.eyeSpacing = 2; it.eyeRotation = 4 }
-        colors("Colour", Mii.EYE_COLORS, Mii::eyeColor)
-        section("Placement")
-        slider("Size", 0, 7, Mii::eyeSize, sizeEnds)
-        slider("Angle", 0, 7, Mii::eyeRotation)
-        slider("Height", 0, 18, Mii::eyeVertical, upDown)
-        slider("Spacing", 0, 12, Mii::eyeSpacing, spacingEnds)
+        picker("Eyes", 48, { mii.eyeType }, { mii.eyeType = it }, MiiLook.EYES, Focus.EYES) { l, i -> l.copy(eyeType = i) }
+        swatches("Colour", RflColors.EYE, { mii.eyeColor }, { mii.eyeColor = it })
+        moves(
+            upDown(0, 18, { mii.eyeVertical }, { mii.eyeVertical = it }),
+            spacing(0, 12, { mii.eyeSpacing }, { mii.eyeSpacing = it }),
+            size(0, 7, { mii.eyeSize }, { mii.eyeSize = it }),
+            tilt(0, 7, { mii.eyeRotation }, { mii.eyeRotation = it }),
+        )
     }
 
     private fun noseTab() {
-        shapes("Nose", 12, Mii::noseType, PartFocus(0.5f, 0.575f, 3.0f)) { it.noseSize = 4; it.noseVertical = 9 }
-        section("Placement")
-        slider("Size", 0, 8, Mii::noseSize, sizeEnds)
-        slider("Height", 0, 18, Mii::noseVertical, upDown)
+        picker("Nose", 12, { mii.noseType }, { mii.noseType = it }, MiiLook.NOSE, Focus.NOSE) { l, i -> l.copy(noseType = i) }
+        moves(
+            upDown(0, 18, { mii.noseVertical }, { mii.noseVertical = it }),
+            size(0, 8, { mii.noseSize }, { mii.noseSize = it }),
+        )
     }
 
     private fun mouthTab() {
-        shapes("Mouth", 24, Mii::lipType, PartFocus(0.5f, 0.69f, 2.8f)) { it.lipSize = 4; it.lipVertical = 13 }
-        colors("Colour", Mii.LIP_COLORS, Mii::lipColor)
-        section("Placement")
-        slider("Size", 0, 8, Mii::lipSize, sizeEnds)
-        slider("Height", 0, 18, Mii::lipVertical, upDown)
+        picker("Mouth", 24, { mii.lipType }, { mii.lipType = it }, MiiLook.MOUTH, Focus.MOUTH) { l, i -> l.copy(mouthType = i) }
+        swatches("Colour", RflColors.MOUTH, { mii.lipColor }, { mii.lipColor = it })
+        moves(
+            upDown(0, 18, { mii.lipVertical }, { mii.lipVertical = it }),
+            size(0, 8, { mii.lipSize }, { mii.lipSize = it }),
+        )
     }
 
     private fun glassesTab() {
-        shapes("Glasses", 9, Mii::glassesType, PartFocus(0.5f, 0.505f, 1.9f), noneFirst = true) { it.glassesSize = 4; it.glassesVertical = 10 }
-        colors("Colour", Mii.GLASSES_COLORS, Mii::glassesColor)
-        section("Placement")
-        slider("Size", 0, 7, Mii::glassesSize, sizeEnds)
-        slider("Height", 0, 20, Mii::glassesVertical, upDown)
+        picker("Glasses", 9, { mii.glassesType }, { mii.glassesType = it }, MiiLook.GLASSES, Focus.GLASSES, noneFirst = true) { l, i ->
+            l.copy(glassType = i)
+        }
+        swatches("Colour", RflColors.GLASSES, { mii.glassesColor }, { mii.glassesColor = it })
+        moves(
+            upDown(0, 20, { mii.glassesVertical }, { mii.glassesVertical = it }),
+            size(0, 7, { mii.glassesSize }, { mii.glassesSize = it }),
+        )
     }
 
     private fun facialHairTab() {
-        shapes("Mustache", 4, Mii::mustacheType, PartFocus(0.5f, 0.64f, 2.5f), noneFirst = true) { it.mustacheSize = 4; it.mustacheVertical = 10 }
-        shapes("Beard", 4, Mii::beardType, PartFocus(0.5f, 0.68f, 1.3f), noneFirst = true)
-        colors("Colour", Mii.HAIR_COLORS, Mii::facialHairColor)
-        section("Mustache placement")
-        slider("Size", 0, 8, Mii::mustacheSize, sizeEnds)
-        slider("Height", 0, 16, Mii::mustacheVertical, upDown)
+        picker("Mustache", 4, { mii.mustacheType }, { mii.mustacheType = it }, MiiLook.MUSTACHE, Focus.MUSTACHE, noneFirst = true) { l, i ->
+            l.copy(mustache = i)
+        }
+        picker("Beard", 4, { mii.beardType }, { mii.beardType = it }, MiiLook.BEARD, Focus.BEARD, noneFirst = true) { l, i -> l.copy(beard = i) }
+        swatches("Colour", RflColors.HAIR, { mii.facialHairColor }, { mii.facialHairColor = it })
+        moves(
+            upDown(0, 16, { mii.mustacheVertical }, { mii.mustacheVertical = it }),
+            size(0, 8, { mii.mustacheSize }, { mii.mustacheSize = it }),
+        )
     }
 
     private fun moleTab() {
         section("Mole")
         toggle("Show a mole", null, { mii.moleOn }, { mii.moleOn = it })
-        slider("Size", 0, 8, Mii::moleSize, sizeEnds)
-        slider("Height", 0, 30, Mii::moleVertical, upDown)
-        slider("Across", 0, 16, Mii::moleHorizontal)
+        moves(
+            upDown(0, 30, { mii.moleVertical }, { mii.moleVertical = it }),
+            axis("Across", Icon.ARROW_LEFT to "Move left", Icon.ARROW_RIGHT to "Move right", 0, 16, { mii.moleHorizontal }, { mii.moleHorizontal = it }),
+            size(0, 8, { mii.moleSize }, { mii.moleSize = it }),
+        )
     }
 
     // --- Saving ---
@@ -531,5 +578,10 @@ internal class MiiEditorPage(
                 runCatching { SaveFile.setLicenseMii(context, game, license.index, result) }
             }
         }
+    }
+
+    private companion object {
+        /** Where a new Mii's parts sit: every part picture uses these. */
+        val BLANK: MiiLook = MiiLook.of(Mii.blank())
     }
 }

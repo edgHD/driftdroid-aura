@@ -195,6 +195,8 @@ internal class Mii(val data: ByteArray) {
             mii.hairType = 33
             mii.hairColor = 1
             mii.browType = 6
+            // 6 is level; 0 would tilt the brows about 67 degrees.
+            mii.browRotation = 6
             mii.browSize = 4
             mii.browVertical = 10
             mii.browSpacing = 2
