@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.MotionEvent
@@ -52,7 +53,10 @@ import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -122,6 +126,7 @@ class ModePickerActivity : Activity(), SheetThemed {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         GamePack.refreshSupportedCode(this)
+        RetroRewindCatalog.releaseCodeFile = File(filesDir, RetroRewindCatalog.RELEASE_CODE_FILE)
         // Portrait on phones, landscape on tablets and handhelds, or the player's choice. When this
         // turns the screen, Android starts the Activity again the right way up straight away.
         requestedOrientation = LauncherOrientation.requested(this)
@@ -613,6 +618,21 @@ class ModePickerActivity : Activity(), SheetThemed {
     private val localTasks = ArrayList<LocalTask>()
     private var trackingRetroInstall = false
     private var pendingRetroLabel: String? = null
+
+    /** Play is waiting for the look at Retro Rewind's release list. */
+    private var checkingRetroRewind = false
+
+    /** The release Play is updating to first: the game starts once it's in. */
+    private var playAfterRetroUpdate: String? = null
+
+    /** An update Play couldn't take this session: Play starts the game without trying it again. */
+    private var failedRetroUpdate: String? = null
+
+    /** "Play anyway" was picked on the new-game-pack notice for this release: not asked again this session. */
+    private var waivedPackNotice: String? = null
+
+    /** When the home card last looked at the release list (elapsed time), 0 before the first look. */
+    private var lastQuietCheck = 0L
     private var watchingModInstall = false
     private var seenModFinishes = ModInstallJob.finishedCount
     private var taskPoller: Runnable? = null
@@ -754,7 +774,15 @@ class ModePickerActivity : Activity(), SheetThemed {
     }
 
     internal fun showRetroRewindMenu() {
-        val sheet = DriftSheet(this, "Retro Rewind", retroRewindVersion()?.let { T("Installed: %s").format(it) })
+        val installed = retroRewindVersion()
+        val sheet = DriftSheet(this, "Retro Rewind", installed?.let { T("Installed: %s").format(it) })
+        val notice = retroRewindNotice()
+        if (installed != null && notice is RetroRewindCatalog.PlayCheck.NeedsGamePack) {
+            sheet.action(T("%s needs a new game pack").format(notice.newest), "Online races stop with error 22010 until then") {
+                sheet.dismiss()
+                showRetroRewindNeedsPack(installed, notice.newest, offerPlay = false)
+            }
+        }
         sheet.action("Check for updates", "Downloads only what changed") {
             sheet.dismiss()
             startDeltaUpdate()
@@ -797,7 +825,7 @@ class ModePickerActivity : Activity(), SheetThemed {
         work({ RetroRewindCatalog.isSupportedCodePul(RetroRewindCatalog.installedCodePulSha256(root)) }) { result ->
             if (isFinishing) return@work
             if (result.getOrDefault(false)) {
-                launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+                checkThenPlayRetroRewind()
             } else {
                 val installed = RetroRewindCatalog.installedVersion(root)
                 beginRetroInstall(
@@ -805,6 +833,100 @@ class ModePickerActivity : Activity(), SheetThemed {
                 )
                 RetroRewindInstallService.startDeltaUpdate(this)
             }
+        }
+    }
+
+    /**
+     * A quick look at Retro Rewind's release list before the race, because Retro WFC turns older
+     * releases away (error 22010): a newer release this phone can run is taken first (the small
+     * update archives) and the game starts once it's in; one that needs new game code gets a word
+     * first, since only a new game pack fixes that. Without a connection, or when the server is
+     * slow, the game simply starts.
+     */
+    private fun checkThenPlayRetroRewind() {
+        val installed = retroRewindVersion() ?: return launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+        RetroRewindCatalog.rememberedPlayCheck(installed)?.let { return actOnPlayCheck(installed, it) }
+        if (checkingRetroRewind) return
+        checkingRetroRewind = true
+        task(T("Checking for Retro Rewind updates..."), { _ ->
+            val look = background.submit(Callable { RetroRewindCatalog.playCheck(installed) })
+            try {
+                look.get(PLAY_CHECK_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                // It carries on, and what it finds is there for the next tap and the home card.
+                RetroRewindCatalog.PlayCheck.Unknown("the check took too long")
+            }
+        }) { result ->
+            checkingRetroRewind = false
+            if (isFinishing || paused) return@task
+            actOnPlayCheck(installed, result.getOrElse { RetroRewindCatalog.PlayCheck.Unknown(it.message ?: "") })
+        }
+    }
+
+    private fun actOnPlayCheck(installed: String, check: RetroRewindCatalog.PlayCheck) {
+        broadcast(Page.Data.INSTALL)
+        when (check) {
+            is RetroRewindCatalog.PlayCheck.Update ->
+                if (failedRetroUpdate == check.target.version || RetroRewindInstallStatus.running) {
+                    launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+                } else {
+                    playAfterRetroUpdate = check.target.version
+                    toast(T("Retro Rewind %s is out. Updating it before the race...").format(check.target.version))
+                    beginRetroInstall(T("Updating Retro Rewind to %s first. The game starts when it's done...").format(check.target.version))
+                    RetroRewindInstallService.startDeltaUpdate(this)
+                }
+            is RetroRewindCatalog.PlayCheck.NeedsGamePack ->
+                if (waivedPackNotice == check.newest) launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+                else showRetroRewindNeedsPack(installed, check.newest, offerPlay = true)
+            else -> launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+        }
+    }
+
+    /** Says why online races will fail with error 22010 until a new game pack is imported, and how
+     * to make one. [offerPlay] adds "Play anyway" (offline races still work). */
+    private fun showRetroRewindNeedsPack(installed: String, newest: String, offerPlay: Boolean) {
+        val sheet = DriftSheet(this, T("Retro Rewind %s is out").format(newest), compact = true)
+        sheet.note(
+            T("It changes the game's code, and yours is Retro Rewind %s. Retro WFC turns older versions away, so online races will stop with error 22010 until this phone gets a new game pack. Offline races still work.\n\nOn your PC, run DriftDroid Builder with your disc again: it takes the newest Retro Rewind by itself. Copy the game pack .zip it makes to this phone and import it here. Retro Rewind then updates itself.")
+                .format(installed),
+        )
+        sheet.action("Get DriftDroid Builder", "Opens its download page") {
+            sheet.dismiss()
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GamePack.BUILDER_URL))) }
+        }
+        if (offerPlay) {
+            sheet.button("Play anyway") {
+                sheet.dismiss()
+                waivedPackNotice = newest
+                launchProduct(MainActivity.PRODUCT_RETRO_REWIND)
+            }
+        }
+        sheet.button("Import game pack", DriftUi.Style.PRIMARY) {
+            sheet.dismiss()
+            importGamePack()
+        }
+        sheet.show()
+    }
+
+    /** What the last look at the release list said, for the Retro Rewind card. */
+    internal fun retroRewindNotice(): RetroRewindCatalog.PlayCheck? =
+        retroRewindVersion()?.let { RetroRewindCatalog.rememberedPlayCheck(it, Long.MAX_VALUE) }
+
+    /** The same look, quietly, for the home card: at most every half hour, and only for an install
+     * whose game code runs here. */
+    internal fun lookForRetroRewindUpdates() {
+        val installed = retroRewindVersion() ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (checkingRetroRewind || RetroRewindInstallStatus.running) return
+        if (lastQuietCheck != 0L && now - lastQuietCheck < QUIET_CHECK_GAP_MS) return
+        if (RetroRewindCatalog.rememberedPlayCheck(installed) != null) return
+        lastQuietCheck = now
+        work({
+            val runs = RetroRewindCatalog.isSupportedCodePul(RetroRewindCatalog.installedCodePulSha256(retroRewindRoot()))
+            if (runs) RetroRewindCatalog.playCheck(installed) else null
+        }) { result ->
+            val check = result.getOrNull()
+            if (check != null && check !is RetroRewindCatalog.PlayCheck.Unknown) broadcast(Page.Data.INSTALL)
         }
     }
 
@@ -865,9 +987,15 @@ class ModePickerActivity : Activity(), SheetThemed {
     }
 
     private fun finishRetroInstall(error: String?, filesCount: Int) {
+        val playNext = playAfterRetroUpdate
+        playAfterRetroUpdate = null
         if (error == null) {
             toast(RetroRewindInstallStatus.successMessage ?: T("Retro Rewind installed (%s files).").format(filesCount), Lx.Tone.PRIMARY)
+            // Play was tapped and the update came first: now the race (after one more look, in
+            // case an even newer release needs a new game pack).
+            if (playNext != null && !paused) launchRetroRewindOrUpdate()
         } else {
+            if (playNext != null) failedRetroUpdate = playNext
             // Leave no half-copied install behind - isRetroRewindInstalled() only checks for
             // Code.pul, and a partial copy that happened to include it would then look
             // "installed" while actually missing tracks/assets. Only when the install really was
@@ -1002,8 +1130,19 @@ class ModePickerActivity : Activity(), SheetThemed {
             }) { result ->
                 val error = result.getOrElse { it.message ?: "unknown error" }
                 if (error == null) {
-                    toast(T("Game pack imported. You can play now."), Lx.Tone.PRIMARY)
-                    broadcast(Page.Data.INSTALL)
+                    RetroRewindCatalog.forgetPlayCheck()
+                    waivedPackNotice = null
+                    failedRetroUpdate = null
+                    if (isRetroRewindInstalled() && GamePack.hasRetroRewind(this) && !RetroRewindInstallStatus.running) {
+                        // A new pack usually carries newer Retro Rewind code: bring the install up
+                        // to it straight away, as "Check for updates" would.
+                        toast(T("Game pack imported."), Lx.Tone.PRIMARY)
+                        beginRetroInstall(T("Bringing Retro Rewind up to date for the new game pack..."))
+                        RetroRewindInstallService.startDeltaUpdate(this)
+                    } else {
+                        toast(T("Game pack imported. You can play now."), Lx.Tone.PRIMARY)
+                        broadcast(Page.Data.INSTALL)
+                    }
                 } else {
                     DriftSheet.message(this, "Game pack", T("Game pack import failed: %s").format(error))
                 }
@@ -1200,6 +1339,12 @@ class ModePickerActivity : Activity(), SheetThemed {
         private const val REQUEST_CODE_OPEN_DOCUMENT = 0x4C4E0001 // "LN"
         private const val REQUEST_CODE_CREATE_DOCUMENT = 0x4C4E0002
         private const val MAX_LOG_FILES = 12
+
+        /** How long Play waits for the release list before starting the game anyway. */
+        private const val PLAY_CHECK_WAIT_MS = 6_000L
+
+        /** The home card looks at the release list at most this often. */
+        private const val QUIET_CHECK_GAP_MS = 30L * 60 * 1000
         private const val MAX_LOG_FILE_BYTES = 4L * 1024 * 1024
         private const val MAX_EXIT_REASONS = 10
     }

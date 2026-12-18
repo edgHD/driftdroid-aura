@@ -84,9 +84,9 @@ internal object RetroRewindCatalog {
             }
             .toList()
 
-    fun fetchReleases(): Result<List<Release>> =
+    fun fetchReleases(timeoutMs: Int = READ_TIMEOUT_MS): Result<List<Release>> =
         try {
-            val body = openStream(MANIFEST_URL, MAX_MANIFEST_BYTES).use { it.readBytes().decodeToString() }
+            val body = openStream(MANIFEST_URL, MAX_MANIFEST_BYTES, timeoutMs).use { it.readBytes().decodeToString() }
             val releases = parseManifest(body)
             if (releases.isEmpty()) {
                 Result.failure(IllegalStateException("the Retro Rewind version list came back empty"))
@@ -130,13 +130,111 @@ internal object RetroRewindCatalog {
     fun inspectDelta(release: Release): DeltaVerdict {
         // Already known to change code: no need to fetch anything to judge it.
         RetroRewindRelease.KNOWN_CODE_PUL_SHA256[release.version]?.let { return verdictFor(it) }
+        // Judged before: a release never changes once it's out.
+        rememberedCode(release)?.let { return if (it == NO_CODE) DeltaVerdict.AssetsOnly else verdictFor(it) }
         return try {
-            // Read as it arrives and dropped as soon as Code.pul has gone by, so even a large
-            // update archive is never held in memory or written to storage just to be judged.
-            val codePul = openStream(release.deltaUrl, MAX_DELTA_BYTES).use { readZipEntry(it, CODE_PUL_ENTRY_SUFFIX) }
-            if (codePul == null) DeltaVerdict.AssetsOnly else verdictFor(sha256Hex(codePul))
+            // The archive's own index first: a few KB instead of the whole update (6.14.3's is
+            // 111 MB). Only when the server won't send parts of files, or the zip is laid out in
+            // a way the index reader doesn't take, is the archive read as it arrives - and even
+            // then dropped as soon as Code.pul has gone by, never held in memory or stored.
+            val codePul =
+                try {
+                    codePulByRange(release.deltaUrl)
+                } catch (_: NoIndex) {
+                    openStream(release.deltaUrl, MAX_DELTA_BYTES).use { readZipEntry(it, CODE_PUL_ENTRY_SUFFIX) }
+                }
+            val sha = codePul?.let(::sha256Hex)
+            rememberCode(release, sha)
+            if (sha == null) DeltaVerdict.AssetsOnly else verdictFor(sha)
         } catch (e: Exception) {
             DeltaVerdict.Failed(e.message ?: "couldn't check that release")
+        }
+    }
+
+    /** The index can't be used for this archive (no ranges, zip64, an odd layout): read it whole. */
+    private class NoIndex(message: String) : Exception(message)
+
+    /**
+     * Code.pul from a remote update archive, fetched in parts: the end of the file (which holds the
+     * zip's directory), the directory itself when it doesn't fit in that, and then Code.pul alone,
+     * checked against the directory's CRC. Null when the archive has no Code.pul.
+     */
+    private fun codePulByRange(url: String): ByteArray? {
+        val tail = fetchPart(url, "bytes=-${ZipIndex.TAIL_BYTES}", ZipIndex.TAIL_BYTES)
+        val directory = ZipIndex.locate(tail.bytes, tail.start) ?: throw NoIndex("no zip directory found")
+        val listing =
+            when {
+                directory.size == 0L -> ByteArray(0)
+                directory.offset >= tail.start -> {
+                    val from = (directory.offset - tail.start).toInt()
+                    tail.bytes.copyOfRange(from, from + directory.size.toInt())
+                }
+                directory.size > MAX_DIRECTORY_BYTES -> throw NoIndex("zip directory too large")
+                else -> fetchPart(url, rangeOf(directory.offset, directory.size), directory.size).bytes
+            }
+        val entries = ZipIndex.entries(listing) ?: throw NoIndex("unreadable zip directory")
+        val entry =
+            entries.firstOrNull { !it.name.endsWith("/") && it.name.endsWith(CODE_PUL_ENTRY_SUFFIX, ignoreCase = true) }
+                ?: return null
+        if (entry.compressedSize > MAX_CODE_PUL_BYTES || entry.size > MAX_CODE_PUL_BYTES) throw NoIndex("Code.pul too large")
+        // The local header's extra field can differ from the directory's, so ask for a little more
+        // than the directory suggests, and again for exactly what's needed if that wasn't enough.
+        val guess = ZipIndex.LOCAL_HEADER + entry.name.length * 4L + LOCAL_EXTRA_ROOM + entry.compressedSize
+        var local = fetchPart(url, rangeOf(entry.localOffset, minOf(guess, tail.total - entry.localOffset)), guess).bytes
+        val start = ZipIndex.dataStart(local) ?: throw NoIndex("no local header where the directory said")
+        if (start + entry.compressedSize > local.size) {
+            val exact = start + entry.compressedSize
+            local = fetchPart(url, rangeOf(entry.localOffset, exact), exact).bytes
+        }
+        return ZipIndex.extract(local, entry) ?: throw NoIndex("Code.pul didn't come out whole")
+    }
+
+    private fun rangeOf(start: Long, length: Long) = "bytes=$start-${start + length - 1}"
+
+    /**
+     * Remembers the Code.pul found in each release's update archive, one line per release:
+     * "<version> <url> <sha256>", or "-" for one without code. Set by the launcher at start; while
+     * it's null, answers are kept for the session only.
+     */
+    @Volatile
+    var releaseCodeFile: File? = null
+
+    /** Name of [releaseCodeFile] in the app's files folder. */
+    const val RELEASE_CODE_FILE = "retro-rewind-releases.txt"
+
+    private const val NO_CODE = "-"
+    private val rememberedCodes = HashMap<String, String>()
+    private var rememberedFrom: File? = null
+
+    private fun rememberedCode(release: Release): String? =
+        synchronized(rememberedCodes) {
+            loadRememberedCodes()
+            rememberedCodes["${release.version} ${release.deltaUrl}"]
+        }
+
+    private fun rememberCode(release: Release, sha256: String?) {
+        synchronized(rememberedCodes) {
+            loadRememberedCodes()
+            rememberedCodes["${release.version} ${release.deltaUrl}"] = sha256 ?: NO_CODE
+            val file = releaseCodeFile ?: return
+            runCatching {
+                val fresh = File(file.path + ".tmp")
+                fresh.writeText(rememberedCodes.entries.joinToString("") { "${it.key} ${it.value}\n" })
+                if (!fresh.renameTo(file)) fresh.delete()
+            }
+        }
+    }
+
+    private fun loadRememberedCodes() {
+        val file = releaseCodeFile ?: return
+        if (rememberedFrom == file) return
+        rememberedFrom = file
+        val lines = runCatching { if (file.isFile) file.readLines() else emptyList() }.getOrDefault(emptyList())
+        for (line in lines) {
+            val fields = line.trim().split(' ')
+            if (fields.size == 3 && (fields[2] == NO_CODE || fields[2].length == 64)) {
+                rememberedCodes.putIfAbsent("${fields[0]} ${fields[1]}", fields[2])
+            }
         }
     }
 
@@ -211,6 +309,84 @@ internal object RetroRewindCatalog {
         return null
     }
 
+    /** What a look at the release list says just before Retro Rewind starts. */
+    sealed class PlayCheck {
+        /** Nothing newer than the installed release. */
+        object UpToDate : PlayCheck()
+
+        /** [target] is newer and runs on the game code this phone has, so it can be taken before
+         * the race (the small update archives). [blocked] names an even newer release that needs
+         * new game code, when there is one. */
+        data class Update(val target: Release, val blocked: String?) : PlayCheck()
+
+        /** [newest] changes game code this phone doesn't have, and nothing between it and the
+         * installed release can be taken instead. Retro WFC turns older releases away (error
+         * 22010), so online races need a new game pack until then; offline ones still work. */
+        data class NeedsGamePack(val newest: String) : PlayCheck()
+
+        /** Couldn't tell: no connection, a slow server, an archive that couldn't be read. */
+        data class Unknown(val reason: String) : PlayCheck()
+    }
+
+    /**
+     * Judges the releases newer than [installed], whose own code is known to run here (the
+     * launcher checks that first). Walking down from the newest: a release without code runs on
+     * the code below it; one with code this phone has makes itself and every code-less release
+     * above it takeable; one with code it doesn't have rules out itself and everything above it.
+     * On reaching the installed release, the code-less releases left above it run on its code.
+     */
+    fun checkBeforePlay(
+        installed: String,
+        releases: List<Release>,
+        maxProbes: Int = MAX_SUPPORT_PROBES,
+        inspect: (Release) -> DeltaVerdict = ::inspectDelta,
+    ): PlayCheck {
+        val newer = releases.filter { compareVersions(it.version, installed) > 0 }.sortedWith(RELEASE_ORDER).asReversed()
+        val newest = newer.firstOrNull() ?: return PlayCheck.UpToDate
+        if (newer.size > maxProbes) return PlayCheck.Unknown("${newer.size} new releases - too many to look through here")
+        var candidate: Release? = null
+        var blocked: String? = null
+        for (release in newer) {
+            when (val verdict = inspect(release)) {
+                is DeltaVerdict.AssetsOnly -> if (candidate == null) candidate = release
+                is DeltaVerdict.SupportedCodeChange -> return PlayCheck.Update(candidate ?: release, blocked)
+                is DeltaVerdict.UnsupportedCodeChange -> {
+                    blocked = newest.version
+                    candidate = null
+                }
+                is DeltaVerdict.Failed -> return PlayCheck.Unknown(verdict.error)
+            }
+        }
+        return candidate?.let { PlayCheck.Update(it, blocked) } ?: PlayCheck.NeedsGamePack(newest.version)
+    }
+
+    private class Answer(val key: String, val check: PlayCheck, val at: Long)
+
+    @Volatile
+    private var lastAnswer: Answer? = null
+
+    /** An answer holds for one installed release and one set of game code. */
+    private fun answerKey(installed: String) = "$installed ${gamePackCodePulSha256 ?: "built-in"}"
+
+    /** Asks the release list (with a short timeout) and judges it with [checkBeforePlay]. A clear
+     * answer is kept for [rememberedPlayCheck]. Blocking: call off the main thread. */
+    fun playCheck(installed: String): PlayCheck {
+        val releases = fetchReleases(PLAY_CHECK_TIMEOUT_MS).getOrElse {
+            return PlayCheck.Unknown(it.message ?: "no connection")
+        }
+        val check = checkBeforePlay(installed, releases)
+        if (check !is PlayCheck.Unknown) lastAnswer = Answer(answerKey(installed), check, System.currentTimeMillis())
+        return check
+    }
+
+    /** The last clear answer for this install and game code, unless older than [maxAgeMs]. */
+    fun rememberedPlayCheck(installed: String, maxAgeMs: Long = PLAY_CHECK_MAX_AGE_MS): PlayCheck? =
+        lastAnswer?.takeIf { it.key == answerKey(installed) && System.currentTimeMillis() - it.at <= maxAgeMs }?.check
+
+    fun forgetPlayCheck() {
+        lastAnswer = null
+    }
+
     /** Version string in an install's RetroRewind6/version.txt, or null if it isn't readable. */
     fun installedVersion(retroRewindRoot: File): String? =
         try {
@@ -247,16 +423,43 @@ internal object RetroRewindCatalog {
      * [ALLOWED_HOSTS] - HttpURLConnection's own redirect following would happily walk off to
      * wherever a redirect pointed, and also silently drops HTTPS->HTTPS cross-host redirects.
      */
-    fun openStream(url: String, maxBytes: Long): InputStream {
+    fun openStream(url: String, maxBytes: Long, timeoutMs: Int = READ_TIMEOUT_MS): InputStream {
+        val connection = connect(url, timeoutMs, range = null)
+        val declared = connection.contentLengthLong
+        if (declared > maxBytes) {
+            connection.disconnect()
+            throw IllegalStateException("response is larger than expected ($declared bytes)")
+        }
+        return BoundedInputStream(connection.inputStream, maxBytes, connection)
+    }
+
+    /** Part of a remote file: [bytes], from [start] in a file [total] bytes long. */
+    private class Part(val bytes: ByteArray, val start: Long, val total: Long)
+
+    /** One ranged GET. Throws [NoIndex] when the server sends the whole file instead. */
+    private fun fetchPart(url: String, range: String, maxBytes: Long): Part {
+        val connection = connect(url, READ_TIMEOUT_MS, range)
+        try {
+            val span = CONTENT_RANGE.find(connection.getHeaderField("Content-Range") ?: "")
+                ?: throw NoIndex("no Content-Range in the answer")
+            val bytes = BoundedInputStream(connection.inputStream, maxBytes, connection).use { it.readBytes() }
+            return Part(bytes, span.groupValues[1].toLong(), span.groupValues[2].toLong())
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun connect(url: String, timeoutMs: Int, range: String?): HttpURLConnection {
         var current = url
         for (hop in 0..MAX_REDIRECTS) {
             if (!isAllowedUrl(current)) {
                 throw IllegalArgumentException("refusing a URL outside the official Retro Rewind service")
             }
             val connection = (URL(current).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                connectTimeout = minOf(CONNECT_TIMEOUT_MS, timeoutMs)
+                readTimeout = timeoutMs
                 instanceFollowRedirects = false
+                if (range != null) setRequestProperty("Range", range)
             }
             connection.connect()
             val code = connection.responseCode
@@ -266,16 +469,13 @@ internal object RetroRewindCatalog {
                 current = location ?: throw IllegalStateException("redirect with no Location header")
                 continue
             }
-            if (code != HttpURLConnection.HTTP_OK) {
+            val wanted = if (range == null) HttpURLConnection.HTTP_OK else HttpURLConnection.HTTP_PARTIAL
+            if (code != wanted) {
                 connection.disconnect()
+                if (range != null && code == HttpURLConnection.HTTP_OK) throw NoIndex("the server doesn't send parts of files")
                 throw IllegalStateException("HTTP $code")
             }
-            val declared = connection.contentLengthLong
-            if (declared > maxBytes) {
-                connection.disconnect()
-                throw IllegalStateException("response is larger than expected ($declared bytes)")
-            }
-            return BoundedInputStream(connection.inputStream, maxBytes, connection)
+            return connection
         }
         throw IllegalStateException("too many redirects")
     }
@@ -333,9 +533,15 @@ internal object RetroRewindCatalog {
     }
 
     private val VERSION_PATTERN = Regex("^[0-9]+(?:\\.[0-9]+){1,3}$")
+    private val CONTENT_RANGE = Regex("bytes\\s+(\\d+)-\\d+/(\\d+)")
     private const val CODE_PUL_ENTRY_SUFFIX = "Binaries/Code.pul"
     private const val MAX_MANIFEST_BYTES = 1L * 1024 * 1024
     private const val MAX_DELTA_BYTES = 4L * 1024 * 1024 * 1024
+    private const val MAX_DIRECTORY_BYTES = 16L * 1024 * 1024
+    private const val MAX_CODE_PUL_BYTES = 64L * 1024 * 1024
+    private const val LOCAL_EXTRA_ROOM = 1024L
+    private const val PLAY_CHECK_TIMEOUT_MS = 5_000
+    private const val PLAY_CHECK_MAX_AGE_MS = 30L * 60 * 1000
     private const val MAX_SUPPORT_PROBES = 8
     private const val MAX_REDIRECTS = 5
     private const val CONNECT_TIMEOUT_MS = 30_000

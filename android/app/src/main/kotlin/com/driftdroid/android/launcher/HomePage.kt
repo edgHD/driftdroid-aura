@@ -13,6 +13,7 @@ import android.widget.TextView
 import com.driftdroid.android.ModManager
 import com.driftdroid.android.ModePickerActivity
 import com.driftdroid.android.R
+import com.driftdroid.android.RetroRewindCatalog
 import com.driftdroid.android.RetroRewindInstallStatus
 import com.driftdroid.android.SaveData
 import com.driftdroid.android.T
@@ -120,15 +121,23 @@ internal class HomePage(host: ModePickerActivity) : Page(host) {
         val notInPack = host.packWithoutRetroRewind()
         val version = host.retroRewindVersion()
         val playable = retroInstalled && !notInPack
+        // What the last look at Retro Rewind's release list said (see ModePickerActivity.checkThenPlayRetroRewind).
+        val notice = if (playable && !busy) host.retroRewindNotice() else null
         val status =
             when {
                 busy -> RetroRewindInstallStatus.label.ifBlank { T("Installing...") }
                 notInPack -> T("Not in your game pack")
+                notice is RetroRewindCatalog.PlayCheck.NeedsGamePack && version != null ->
+                    T("Version %s · %s needs a new game pack to race online").format(version, notice.newest)
+                notice is RetroRewindCatalog.PlayCheck.Update ->
+                    T("Ready · updates to %s when you play").format(notice.target.version)
                 retroInstalled -> if (version != null) T("Ready · version %s").format(version) else T("Ready")
                 else -> T("300+ tracks, free. About 1.9 GB")
             }
+        if (playable && !busy) host.lookForRetroRewindUpdates()
         retroCard.set(
             ready = playable && !busy,
+            attention = notice is RetroRewindCatalog.PlayCheck.NeedsGamePack,
             status = status,
             primaryLabel = if (playable) "Play" else "Install",
             primaryIcon = if (playable) Icon.PLAY else Icon.DOWNLOAD,
@@ -201,11 +210,13 @@ internal class HomePage(host: ModePickerActivity) : Page(host) {
             primaryEnabled: Boolean,
             onPrimary: () -> Unit,
             menu: (() -> Unit)?,
+            // Playable, but something needs the player's eye: an amber dot instead of a green one.
+            attention: Boolean = false,
         ) {
             // Not playable yet: the banner fades to grey rather than hiding behind a black veil.
             banner.colorFilter = if (ready) null else ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0.15f) })
             banner.alpha = if (ready) 1f else 0.55f
-            statusRow.getChildAt(0).background = Lx.rounded(context, if (ready) Lx.ACCENT else Lx.AMBER, 4f)
+            statusRow.getChildAt(0).background = Lx.rounded(context, if (ready && !attention) Lx.ACCENT else Lx.AMBER, 4f)
             (statusRow.getChildAt(1) as TextView).apply {
                 text = status
                 setTextColor(if (ready) Lx.TEXT else Lx.MUTED)
