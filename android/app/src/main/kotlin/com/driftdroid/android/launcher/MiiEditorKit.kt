@@ -301,8 +301,9 @@ internal class MovePad(context: Context, private val onChange: (direction: Int) 
 }
 
 /**
- * Round colour swatches in one row, the picked one ringed. When the row is wider than the room it
- * slides sideways, faded at the cut edge, and turns to keep the picked colour in view.
+ * Round colour swatches, the picked one ringed, in as many rows as the room allows: a grid when they
+ * all fit (rows evenly filled - six in four columns are two rows of three), otherwise the rows that
+ * fit, sliding sideways, faded at the cut edge and turned to keep the picked colour in view.
  */
 internal class Swatches(
     context: Context,
@@ -314,16 +315,16 @@ internal class Swatches(
     private val dots = ArrayList<FrameLayout>()
     private val size = Lx.dp(context, 34f)
     private val gap = Lx.dp(context, 8f)
+    private val grid = Grid()
     private var revealed = -1
 
-    /** The row's height. */
+    /** One row's height: the least room they need. */
     val rowHeight: Int get() = size
 
     init {
         isHorizontalScrollBarEnabled = false
         isHorizontalFadingEdgeEnabled = true
         setFadingEdgeLength(Lx.dp(context, 28f))
-        val row = Lx.hbox(context)
         palette.forEachIndexed { i, color ->
             val dot = FrameLayout(context)
             val check = ImageView(context)
@@ -336,10 +337,27 @@ internal class Swatches(
                 sync()
             }
             dots += dot
-            row.addView(dot, LinearLayout.LayoutParams(size, size).apply { if (i < palette.size - 1) marginEnd = gap })
+            grid.addView(dot)
         }
-        addView(row)
+        addView(grid, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         sync()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val n = palette.size
+        val across =
+            if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) n
+            else max(1, (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight + gap) / (size + gap))
+        val down =
+            if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) n
+            else max(1, (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom + gap) / (size + gap))
+        val rows = if (n <= across * down) (n + across - 1) / across else down
+        val perRow = (n + rows - 1) / rows
+        if (perRow != grid.perRow) {
+            grid.perRow = perRow
+            revealed = -1
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -365,18 +383,37 @@ internal class Swatches(
     private fun reveal(index: Int, smooth: Boolean) {
         if (index == revealed || index !in palette.indices || width == 0) return
         revealed = index
-        val x = index * (size + gap)
+        val x = (index % grid.perRow) * (size + gap)
         if (x >= scrollX && x + size <= scrollX + width) return
         val to = (x - (width - size) / 2).coerceAtLeast(0)
         if (smooth) smoothScrollTo(to, 0) else scrollTo(to, 0)
+    }
+
+    private inner class Grid : ViewGroup(context) {
+        var perRow = 1
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val spec = MeasureSpec.makeMeasureSpec(size, MeasureSpec.EXACTLY)
+            for (i in 0 until childCount) getChildAt(i).measure(spec, spec)
+            val rows = (childCount + perRow - 1) / perRow
+            setMeasuredDimension(perRow * size + (perRow - 1) * gap, rows * size + max(0, rows - 1) * gap)
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            for (i in 0 until childCount) {
+                val x = (i % perRow) * (size + gap)
+                val y = (i / perRow) * (size + gap)
+                getChildAt(i).layout(x, y, x + size, y + size)
+            }
+        }
     }
 }
 
 /**
  * The top of the editor on a phone held upright: the Mii on the left, [stageHeight] tall; its name
- * and the move pad on the right; and the open tab's [colors] in the room left under the pad, where
- * they slide sideways if they don't all fit. With no room there for even one row, the colours go
- * under the Mii instead, across the whole width.
+ * and the move pad on the right; and the open tab's [colors] in the room left under the pad, in as
+ * many rows as fit there (sliding sideways if they still don't all fit). With no room there for even
+ * one row, they go under the Mii instead, in one sliding row across the whole width.
  */
 @SuppressLint("ViewConstructor")
 internal class MiiTop(
@@ -409,7 +446,7 @@ internal class MiiTop(
             if (beside) {
                 colors.measure(exactly(sideWidth), MeasureSpec.makeMeasureSpec(room, MeasureSpec.AT_MOST))
             } else {
-                colors.measure(exactly(inner), UNSPECIFIED)
+                colors.measure(exactly(inner), MeasureSpec.makeMeasureSpec(least(colors, inner), MeasureSpec.AT_MOST))
                 height += gap + colors.measuredHeight
             }
         }
@@ -477,6 +514,9 @@ internal class Wheel(context: Context, private val label: String, private val on
     private var dragging = false
 
     val value: Int get() = picked
+
+    /** Each time a new choice passes through the band (for a click). */
+    var onTick: (() -> Unit)? = null
 
     init {
         isFocusable = true
@@ -678,6 +718,7 @@ internal class Wheel(context: Context, private val label: String, private val on
         if (c == centred) return
         centred = c
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        onTick?.invoke()
     }
 
     private fun release() {

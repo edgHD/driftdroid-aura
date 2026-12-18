@@ -30,12 +30,12 @@ import kotlin.random.Random
  * recordings ship with the app - and kept in the cache after that.
  *
  * The loop stays quiet if music is already playing on the phone, and pauses if another app starts
- * some. [on] (remembered) turns it all off.
+ * some. The music and the sounds each have their own switch, remembered (in Settings, and behind the
+ * editor's speaker button).
  */
 internal class MiiEditorSounds(private val context: Context) {
-    enum class Effect { PICK, COLOR, STEP_UP, STEP_DOWN, ON, OFF, FAVORITE_ON, FAVORITE_OFF, BOY, GIRL, TAB, SAVED }
+    enum class Effect { PICK, COLOR, STEP_UP, STEP_DOWN, ON, OFF, FAVORITE_ON, FAVORITE_OFF, BOY, GIRL, TAB, SAVED, WHEEL }
 
-    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val audio = context.getSystemService(AudioManager::class.java)
     private val musicAttributes =
@@ -47,6 +47,7 @@ internal class MiiEditorSounds(private val context: Context) {
             .build()
     private val ids = IntArray(Effect.entries.size)
     private var lastStep = 0L
+    private var lastWheel = 0L
 
     @Volatile private var music: ShortArray? = null
     @Volatile private var track: AudioTrack? = null
@@ -57,13 +58,18 @@ internal class MiiEditorSounds(private val context: Context) {
 
     @Volatile private var released = false
 
-    /** Music and sounds on or off; remembered. */
-    var on: Boolean = prefs.getBoolean(KEY_ON, true)
+    /** The loop on or off; remembered. */
+    var musicOn: Boolean
+        get() = musicOn(context)
         set(value) {
-            field = value
-            prefs.edit().putBoolean(KEY_ON, value).apply()
+            setMusicOn(context, value)
             if (value) startMusic() else pauseMusic()
         }
+
+    /** The little sounds on or off; remembered. */
+    var effectsOn: Boolean
+        get() = effectsOn(context)
+        set(value) = setEffectsOn(context, value)
 
     init {
         Thread({ prepare() }, "mii-sounds").apply {
@@ -94,12 +100,17 @@ internal class MiiEditorSounds(private val context: Context) {
     }
 
     fun play(effect: Effect) {
-        if (!on || released) return
+        if (released || !effectsOn) return
+        val now = SystemClock.uptimeMillis()
         if (effect == Effect.STEP_UP || effect == Effect.STEP_DOWN) {
             // A held arrow steps every 45 ms; a tick for each is plenty, but no faster.
-            val now = SystemClock.uptimeMillis()
             if (now - lastStep < 40) return
             lastStep = now
+        }
+        if (effect == Effect.WHEEL) {
+            // A flung wheel passes rows faster than that: one click per 30 ms reads as a whirr.
+            if (now - lastWheel < 30) return
+            lastWheel = now
         }
         val id = ids[effect.ordinal]
         if (id != 0) pool.play(id, EFFECT_VOLUME, EFFECT_VOLUME, 1, 0, 1f)
@@ -124,7 +135,7 @@ internal class MiiEditorSounds(private val context: Context) {
     }
 
     private fun startMusic() {
-        if (released || !showing || !on) return
+        if (released || !showing || !musicOn) return
         val loop = music ?: return
         // Someone's listening to their own music: leave it be.
         if (audio.isMusicActive) return
@@ -218,7 +229,7 @@ internal class MiiEditorSounds(private val context: Context) {
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> track?.pause()
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> track?.setVolume(MUSIC_VOLUME * 0.3f)
                 AudioManager.AUDIOFOCUS_GAIN ->
-                    if (showing && on) {
+                    if (showing && musicOn) {
                         track?.let {
                             it.setVolume(MUSIC_VOLUME)
                             it.play()
@@ -269,9 +280,23 @@ internal class MiiEditorSounds(private val context: Context) {
         return b.array()
     }
 
-    private companion object {
-        const val PREFS = "mii_editor"
-        const val KEY_ON = "sound"
+    companion object {
+        private const val PREFS = "mii_editor"
+        private const val KEY_MUSIC = "music"
+        private const val KEY_EFFECTS = "effects"
+
+        /** One switch for both, before each had its own: what it was set to is where they start. */
+        private const val KEY_BOTH = "sound"
+
+        private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        fun musicOn(context: Context): Boolean = prefs(context).let { it.getBoolean(KEY_MUSIC, it.getBoolean(KEY_BOTH, true)) }
+
+        fun effectsOn(context: Context): Boolean = prefs(context).let { it.getBoolean(KEY_EFFECTS, it.getBoolean(KEY_BOTH, true)) }
+
+        fun setMusicOn(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_MUSIC, on).apply()
+
+        fun setEffectsOn(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_EFFECTS, on).apply()
 
         /** Bump when the sounds change, so the cached ones are made again. */
         const val VERSION = "v1"
@@ -525,6 +550,12 @@ internal object Synth {
                 noise(out, 0.0, 0.004, 0.4f, random)
                 note(out, 0.0, 0.008, 2600.0, 0.3f, TICK, release = 0.015)
                 peak = 0.3f
+            }
+            MiiEditorSounds.Effect.WHEEL -> {
+                // A soft wooden click, lower and shorter than an arrow's tick.
+                noise(out, 0.0, 0.003, 0.25f, random)
+                note(out, 0.0, 0.012, 1150.0, 0.45f, TICK, release = 0.02)
+                peak = 0.28f
             }
             MiiEditorSounds.Effect.SAVED -> {
                 intArrayOf(72, 76, 79).forEachIndexed { i, n -> note(out, i * 0.07, 0.07, hz(n), 0.3f, VIBES, release = 0.15) }

@@ -46,6 +46,20 @@ internal class SettingsPage(host: ModePickerActivity) : Page(host) {
                     host.broadcast(Data.MIIS)
                 },
             )
+            for ((label, detail, music) in listOf(
+                Triple("Mii editor music", "The tune that plays while you make or change a Mii", true),
+                Triple("Mii editor sound effects", "A little sound for each choice in the Mii editor", false),
+            )) {
+                val sw = Switch(context)
+                sw.isOn = if (music) MiiEditorSounds.musicOn(context) else MiiEditorSounds.effectsOn(context)
+                sw.layoutParams = Lx.switchLp(context)
+                add(
+                    Lx.settingsRow(context, Icon.VOLUME_UP, label, detail, Lx.MUTED, sw) {
+                        sw.isOn = !sw.isOn
+                        if (music) MiiEditorSounds.setMusicOn(context, sw.isOn) else MiiEditorSounds.setEffectsOn(context, sw.isOn)
+                    },
+                )
+            }
             row(Icon.IMAGE, "App icon", "Put a shortcut with your own picture on the home screen") { IconSettings.show(host) }
             row(Icon.BUG, "Export diagnostics", "Logs to attach to a bug report - review before sharing") { host.exportDiagnostics() }
         }

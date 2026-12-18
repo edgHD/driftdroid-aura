@@ -10,6 +10,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import com.driftdroid.android.ModePickerActivity
 import com.driftdroid.android.T
@@ -25,6 +26,7 @@ import com.driftdroid.android.mii.render.RenderTile
 import com.driftdroid.android.mii.render.RflColors
 import com.driftdroid.android.profile.SaveFile
 import com.driftdroid.android.ui.DriftSheet
+import com.driftdroid.android.ui.DriftUi
 import com.driftdroid.android.ui.Icon
 import com.driftdroid.android.ui.IconDrawable
 import com.driftdroid.android.ui.Lx
@@ -111,12 +113,23 @@ internal class MiiEditorPage(
     override fun actions(): List<View> {
         val speaker = Lx.iconButton(context, Icon.VOLUME_UP, "Music and sounds") {}
         val paint = {
-            speaker.setImageDrawable(IconDrawable(if (sounds.on) Icon.VOLUME_UP else Icon.VOLUME_OFF, if (sounds.on) Lx.TEXT else Lx.MUTED))
-            speaker.contentDescription = if (sounds.on) T("Music and sounds: on") else T("Music and sounds: off")
+            val on = sounds.musicOn || sounds.effectsOn
+            speaker.setImageDrawable(IconDrawable(if (on) Icon.VOLUME_UP else Icon.VOLUME_OFF, if (on) Lx.TEXT else Lx.MUTED))
         }
         speaker.setOnClickListener {
-            sounds.on = !sounds.on
-            paint()
+            val sheet = DriftSheet(host, T("Music and sounds"))
+            sheet.toggle("Music", "The tune that plays while you edit", sounds.musicOn) {
+                sounds.musicOn = it
+                paint()
+            }
+            sheet.toggle("Sound effects", "A little sound for each choice, step and turn of a wheel", sounds.effectsOn) {
+                sounds.effectsOn = it
+                if (it) sounds.play(MiiEditorSounds.Effect.ON)
+                paint()
+            }
+            sheet.note("Also in Settings, under Launcher.")
+            sheet.button("Done", DriftUi.Style.PRIMARY) { sheet.dismiss() }
+            sheet.show()
         }
         paint()
         (speaker.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8f)
@@ -362,10 +375,28 @@ internal class MiiEditorPage(
         colorBox.visibility = View.VISIBLE
     }
 
-    /** The move pad's arrows for this tab. */
-    private fun moves(vararg axes: Axis, toggle: MovePad.Toggle? = null) {
-        pad.set(axes.toList(), toggle)
-        padAxes = axes.size
+    /**
+     * The move pad's arrows for this tab. With [shown], only while the part is there (a mole, a
+     * mustache, glasses): none to move a part the Mii doesn't have.
+     */
+    private fun moves(vararg axes: Axis, toggle: MovePad.Toggle? = null, shown: (() -> Boolean)? = null) {
+        if (shown == null) {
+            pad.set(axes.toList(), toggle)
+            padAxes = axes.size
+            return
+        }
+        var showing: Boolean? = null
+        val update = {
+            val now = shown()
+            if (now != showing) {
+                showing = now
+                pad.set(if (now) axes.toList() else emptyList(), if (now) toggle else null)
+                padAxes = if (now) axes.size else 0
+                padHint.visibility = if (padAxes == 0) View.VISIBLE else View.GONE
+            }
+        }
+        update()
+        syncers += update
     }
 
     private fun axis(
@@ -451,7 +482,8 @@ internal class MiiEditorPage(
         )
 
     /**
-     * The birthday on two wheels, day and month, in the order this phone's language writes a date.
+     * The birthday: just the date, until it's tapped; then two wheels, day and month, in the order
+     * this phone's language writes a date, until Done (or the date again) folds them away.
      * "–" on either is no birthday, and the other follows it; turning one while the other is
      * still "–" fills that in, and a shorter month rolls the day back to its last. So the date
      * is always a real one, or none.
@@ -460,8 +492,19 @@ internal class MiiEditorPage(
         section("Birthday")
         val month0 = mii.birthMonth.takeIf { it in 1..12 } ?: 0
         val day0 = if (month0 == 0) 0 else mii.birthDay.coerceIn(1, daysIn(month0))
-        val said = Lx.caption(context, "", Lx.MUTED, 1)
-        val tell = { d: Int, m: Int -> said.text = if (m == 0) T("No birthday set.") else T("Birthday: %s").format(dayAndMonth(d, m)) }
+        val said = Lx.text(context, "", 15f, Lx.TEXT, Lx.MEDIUM, 1)
+        val chevron = ImageView(context)
+        chevron.setImageDrawable(IconDrawable(Icon.CHEVRON, Lx.MUTED))
+        chevron.rotation = 90f
+        val summary = Lx.hbox(context)
+        summary.background = Lx.fieldBackground(context)
+        summary.setPadding(dp(14f), 0, dp(10f), 0)
+        summary.addView(said, Lx.lp(context, 0f, -2f, 1f))
+        summary.addView(chevron, Lx.lp(context, 24f, 24f))
+        val tell = { d: Int, m: Int ->
+            said.text = if (m == 0) T("No birthday") else dayAndMonth(d, m)
+            summary.contentDescription = if (m == 0) T("Birthday: none. Tap to choose") else T("Birthday: %s. Tap to change").format(dayAndMonth(d, m))
+        }
         lateinit var days: Wheel
         lateinit var months: Wheel
         val store = { d: Int, m: Int ->
@@ -495,6 +538,9 @@ internal class MiiEditorPage(
             }
         days.setItems(dayChoices(month0), day0, animate = false)
         months.setItems(listOf(Wheel.NONE) + (1..12).map { monthName(it) }, month0, animate = false)
+        // A soft click for each day or month that rolls past.
+        days.onTick = { sounds.play(MiiEditorSounds.Effect.WHEEL) }
+        months.onTick = { sounds.play(MiiEditorSounds.Effect.WHEEL) }
         val row = Lx.hbox(context, Gravity.TOP)
         val order = if (dayFirst()) listOf(days to "Day", months to "Month") else listOf(months to "Month", days to "Day")
         order.forEachIndexed { i, (wheel, label) ->
@@ -503,8 +549,26 @@ internal class MiiEditorPage(
             box.addView(wheel)
             row.addView(box, Lx.lp(context, 0f, -2f, if (wheel === months) 1.4f else 1f, end = if (i == 0) 12f else 0f))
         }
-        controls.addView(row)
-        controls.addView(said, Lx.lp(context, top = 8f))
+        val open = Lx.vbox(context)
+        open.visibility = View.GONE
+        open.addView(row, Lx.lp(context, top = 12f))
+        val done = Lx.button(context, "Done", Lx.Tone.SECONDARY, Icon.CHECK, compact = true) {}
+        open.addView(done, Lx.lp(context, -2f, -2f, top = 10f).apply { gravity = Gravity.END })
+        val fold = { opening: Boolean ->
+            open.visibility = if (opening) View.VISIBLE else View.GONE
+            chevron.rotation = if (opening) -90f else 90f
+            // Bring the wheels into view once they're laid out, if they open below the fold.
+            if (opening) {
+                scroll.post {
+                    val need = open.bottom + dp(16f) - scroll.height
+                    if (need > scroll.scrollY) scroll.smoothScrollTo(0, need)
+                }
+            }
+        }
+        summary.setOnClickListener { fold(open.visibility != View.VISIBLE) }
+        done.setOnClickListener { fold(false) }
+        controls.addView(summary, Lx.lp(context, -1f, 48f))
+        controls.addView(open)
         tell(day0, month0)
     }
 
@@ -561,18 +625,44 @@ internal class MiiEditorPage(
         return java.text.SimpleDateFormat("LLLL", locale).format(date.time).replaceFirstChar { it.titlecase(locale) }
     }
 
-    /** Height and weight, on the whole Mii: the picture shows it standing while this tab is open. */
+    /**
+     * Height and weight, on the whole Mii: the picture shows it standing while this tab is open. As
+     * on the Wii, a bar from one end to the other with no number on it; a word says where it is.
+     */
     private fun bodyTab() {
         moves(
             // 128 settings each: a tap moves one, and holding speeds up.
             axis("Height", Icon.ARROW_DOWN to "Shorter", Icon.ARROW_UP to "Taller", 0, 127, { mii.height }, { mii.height = it }),
             axis("Weight", Icon.CLOSER to "Slimmer", Icon.APART to "Heavier", 0, 127, { mii.weight }, { mii.weight = it }),
         )
+        section("Build")
+        bar("Height", "Short" to "Tall", HEIGHT_WORDS, { mii.height }, { mii.height = it })
+        bar("Weight", "Slim" to "Heavy", WEIGHT_WORDS, { mii.weight }, { mii.weight = it })
         controls.addView(
-            Lx.caption(context, T("Tap an arrow for one step, or hold it to keep going. The camera stays put, so a taller Mii stands taller in the picture."), Lx.FAINT, 3),
-            Lx.lp(context, top = 6f),
+            Lx.caption(context, T("Slide, or tap an arrow by the Mii for one small step. The camera stays put, so a taller Mii stands taller in the picture."), Lx.FAINT, 3),
+            Lx.lp(context, top = 10f),
         )
         swatches("Shirt (favorite colour)", RflColors.FAVORITE, { mii.favoriteColor }, { mii.favoriteColor = it }, Mii.FAVORITE_COLOR_NAMES)
+    }
+
+    /** A 0-127 setting on a bar; [words] (very low to very high) say roughly where it is. */
+    private fun bar(label: String, ends: Pair<String, String>, words: List<String>, get: () -> Int, set: (Int) -> Unit) {
+        val word = { v: Int -> T(words[(v * words.size / 128).coerceIn(0, words.size - 1)]) }
+        val slider =
+            Lx.slider(context, label, 0, 127, get(), word, T(ends.first) to T(ends.second)) { v ->
+                val was = get()
+                if (v == was) return@slider
+                set(v)
+                sounds.play(if (v > was) MiiEditorSounds.Effect.STEP_UP else MiiEditorSounds.Effect.STEP_DOWN)
+                changed()
+            }
+        val seek = slider.getChildAt(1) as SeekBar
+        val value = (slider.getChildAt(0) as LinearLayout).getChildAt(1) as TextView
+        syncers += {
+            if (seek.progress != get()) seek.progress = get()
+            value.text = word(get())
+        }
+        controls.addView(slider)
     }
 
     private fun faceTab() {
@@ -641,6 +731,7 @@ internal class MiiEditorPage(
         moves(
             upDown(0, 20, { mii.glassesVertical }, { mii.glassesVertical = it }),
             size(0, 7, { mii.glassesSize }, { mii.glassesSize = it }),
+            shown = { mii.glassesType != 0 },
         )
     }
 
@@ -650,9 +741,11 @@ internal class MiiEditorPage(
         }
         picker("Beard", 4, { mii.beardType }, { mii.beardType = it }, MiiLook.BEARD, Focus.BEARD, noneFirst = true) { l, i -> l.copy(beard = i) }
         swatches("Colour", RflColors.HAIR, { mii.facialHairColor }, { mii.facialHairColor = it })
+        // The arrows move the mustache (a beard grows where it grows).
         moves(
             upDown(0, 16, { mii.mustacheVertical }, { mii.mustacheVertical = it }),
             size(0, 8, { mii.mustacheSize }, { mii.mustacheSize = it }),
+            shown = { mii.mustacheType != 0 },
         )
     }
 
@@ -663,6 +756,7 @@ internal class MiiEditorPage(
             upDown(0, 30, { mii.moleVertical }, { mii.moleVertical = it }),
             axis("Across", Icon.ARROW_LEFT to "Move left", Icon.ARROW_RIGHT to "Move right", 0, 16, { mii.moleHorizontal }, { mii.moleHorizontal = it }),
             size(0, 8, { mii.moleSize }, { mii.moleSize = it }),
+            shown = { mii.moleOn },
         )
     }
 
@@ -729,5 +823,8 @@ internal class MiiEditorPage(
         val BLANK: MiiLook = MiiLook.of(Mii.blank())
 
         const val TURN_HINT = "Drag the Mii to turn it. Double-tap to face it forwards."
+
+        val HEIGHT_WORDS = listOf("Very short", "Short", "Average", "Tall", "Very tall")
+        val WEIGHT_WORDS = listOf("Very slim", "Slim", "Average", "Heavy", "Very heavy")
     }
 }
