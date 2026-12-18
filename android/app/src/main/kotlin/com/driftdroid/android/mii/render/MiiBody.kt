@@ -1,19 +1,29 @@
 package com.driftdroid.android.mii.render
 
 import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * A simple, clean body for a Mii's head to sit on: rounded torso in the favourite colour, arms,
- * hands in the skin tone, dark trousers and shoes, a soft shadow underfoot. Drawn here from plain
- * shapes, not taken from any game; it is only there so height and weight can be seen.
+ * The body a Mii's head sits on, in the Wii's style: a shirt in the favourite colour with long
+ * sleeves and round hands of the same colour, the arms held out a little, dark grey trousers on
+ * thin legs with rounded shoes, and a soft shadow underfoot. A boy's shirt ends at the hips over
+ * round-bottomed trousers; a girl's flares out into a tunic that reaches the tops of her legs.
  *
- * Units are the head's (a face is about 50 across); the floor is y = 0 and the figure faces +z.
+ * Drawn here from plain shapes (nothing is taken from a game), to proportions measured off the
+ * Wii's own Miis: at the average build the head is a little under half the Mii's height.
+ *
+ * Units are the head's (its chin is at y = 0, its face about 53 across); the floor is y = 0 and
+ * the figure faces +z.
  */
 internal object MiiBody {
-    private const val PANTS = 0xFF3B3F48.toInt()
-    private const val SHOES = 0xFF2A2C33.toInt()
+    private const val PANTS = 0xFF41444F.toInt()
+    private const val SHOES = 0xFF373943.toInt()
+
+    /** How glossy the clothes are: the Wii's Miis have a soft sheen. */
+    private const val SHEEN = 0.22f
+    private const val SHOE_SHEEN = 0.3f
 
     /** 0.62 (height 0) to 1.38 (127); an average Mii (64) is 1. */
     fun tall(height: Int): Float = 0.62f + 0.76f * (height.coerceIn(0, 127) / 127f)
@@ -21,82 +31,202 @@ internal object MiiBody {
     /** 0.66 (weight 0) to 1.34 (127). */
     fun wide(weight: Int): Float = 0.66f + 0.68f * (weight.coerceIn(0, 127) / 127f)
 
-    /** Where the head's base sits for this build. */
-    fun neck(look: MiiLook): Float {
-        val t = tall(look.height)
-        return 6f + 40f * t + 54f * t + 1f
+    /**
+     * Where everything goes for one build, measured off the Wii's own boy and girl at the average
+     * build (head-unit equivalents of their pixels): height stretches legs and body alike, weight
+     * widens the body and thickens the limbs.
+     */
+    class Frame(val girl: Boolean, height: Int, weight: Int) {
+        constructor(look: MiiLook) : this(look.girl, look.height, look.weight)
+
+        val t = tall(height)
+        val wd = wide(weight)
+        val limb = sqrt(wd)
+        private val thick = wd.pow(0.7f)
+
+        val footTop = 7.1f * (0.6f + 0.4f * t)
+        val crotch = footTop + 33.6f * t
+        /** Where the head's chin goes. */
+        val chin = crotch + 46f * t
+        /** The bottom of the shirt: the hips for a boy, the tops of the legs for a girl. */
+        val hem = if (girl) crotch + 0.8f * t else crotch + 14.1f * t
+        /** Where a boy's shirt starts to round over into the shoulders. */
+        val shoulderLine = crotch + 37.4f * t
+        /** The top of the shirt, just inside the head. */
+        val collar = chin + 1.1f
+
+        /** Half widths. A boy's shirt goes straight down; a girl's tunic flares from her shoulders to the hem. */
+        val chest = 14.1f * wd
+        val tunicTop = 10.2f * wd
+        val tunicTopY = crotch + 34.3f * t
+        val tunicHem = 18.7f * wd
+
+        /** A leg's radius at the top, the knee and the ankle: thick thighs, slim calves. */
+        val legTop = 5.5f * thick
+        val knee = 4.2f * thick
+        val ankle = 3.3f * thick
+        val legX = 7f * wd.pow(0.8f)
+        /** The trousers' half width where the legs leave them: the legs' outsides carry straight on. */
+        val seat = legX + legTop
+
+        val armR = 3.9f * thick
+        val handR = 6f * limb
+        /** Where an arm starts, inside the shoulder so its rounded end never shows. */
+        val shoulder = floatArrayOf(8.4f * wd, crotch + 40.2f * t, 0f)
+        val hand: FloatArray
+
+        init {
+            // Held out at the Wii's angle (a girl's a little wider, clear of her tunic), and
+            // further if the hand would sink into a wide body.
+            val y = crotch + 6f * t
+            val x = maxOf(shoulder[0] + (if (girl) 22.6f else 21.6f) * t, halfWidthAt(y) + handR + 1.5f)
+            hand = floatArrayOf(x, y, 1f)
+        }
+
+        /** How far the shirt (or trousers) reaches either side at height [y]. */
+        fun halfWidthAt(y: Float): Float =
+            when {
+                y < (if (girl) hem else crotch) -> seat
+                girl -> tunicHem + (tunicTop - tunicHem) * ((y - hem) / (tunicTopY - hem)).coerceIn(0f, 1f)
+                y < hem -> seat + (chest - seat) * (y - crotch) / (hem - crotch)
+                else -> chest
+            }
     }
+
+    /** Where the head's base sits for this build. */
+    fun neck(look: MiiLook): Float = Frame(look).chin
+
+    /** The top of the tallest hairstyle above the chin. */
+    const val HAIR_TOP = 72f
 
     /** The tallest any Mii gets, head included: for a camera that keeps every build in frame. */
-    val TALLEST: Float get() = 6f + 94f * tall(127) + 1f + 80f
+    val TALLEST: Float = Frame(false, 127, 64).chin + HAIR_TOP
 
     fun build(look: MiiLook): List<Pair<Mesh, Material>> {
-        val t = tall(look.height)
-        val wd = wide(look.weight)
-        val limb = sqrt(wd)
-        val shirt = RflColors.pick(RflColors.FAVORITE, look.favorite)
-        val skin = RflColors.pick(RflColors.SKIN, look.skin)
+        val f = Frame(look)
+        val shirt = Material(Material.SOLID, RflColors.pick(RflColors.FAVORITE, look.favorite), shine = SHEEN)
+        val pants = Material(Material.SOLID, PANTS, shine = SHEEN)
+        val shoes = Material(Material.SOLID, SHOES, shine = SHOE_SHEEN)
         val out = ArrayList<Pair<Mesh, Material>>()
 
-        val hip = 6f + 40f * t
-        val shoulder = hip + 54f * t
-        val halfW = 21f * wd
-        val halfD = 13f * (0.55f + 0.45f * wd)
+        out += (if (f.girl) tunic(f) else shirt(f)) to shirt
+        if (!f.girl) out += trousers(f) to pants
 
-        // Torso: a tall rounded bean, widest at the chest, narrowing into the neck.
-        val torso = listOf(
-            Ring(hip - 6f, 0f, 0f),
-            Ring(hip - 5f, halfW * 0.62f, halfD * 0.62f),
-            Ring(hip - 2f, halfW * 0.92f, halfD * 0.92f),
-            Ring(hip + 4f * t, halfW, halfD),
-            Ring(hip + 18f * t, halfW * 0.97f, halfD * 0.97f),
-            Ring(hip + 34f * t, halfW * 1.0f, halfD),
-            Ring(shoulder - 8f, halfW * 1.04f, halfD * 1.02f),
-            Ring(shoulder - 3f, halfW * 0.98f, halfD * 0.95f),
-            Ring(shoulder, halfW * 0.82f, halfD * 0.82f),
-            Ring(shoulder + 2.5f, halfW * 0.52f, halfD * 0.6f),
-            Ring(shoulder + 3.5f, 7f, 6f),
-            Ring(shoulder + 6f, 6.5f, 6f),
-            Ring(shoulder + 7f, 0f, 0f),
-        )
-        out += lathe(torso) to Material(Material.SOLID, shirt)
-
-        // Trousers: a short round piece the legs come out of.
-        val belt = listOf(
-            Ring(hip - 8f, 0f, 0f),
-            Ring(hip - 7f, halfW * 0.7f, halfD * 0.7f),
-            Ring(hip - 3f, halfW * 0.97f, halfD * 0.96f),
-            Ring(hip + 3f * t, halfW * 1.01f, halfD * 1.01f),
-            Ring(hip + 4f * t, halfW * 0.9f, halfD * 0.9f),
-            Ring(hip + 4.5f * t, 0f, 0f),
-        )
-        out += lathe(belt) to Material(Material.SOLID, PANTS)
-
-        // Legs and shoes.
-        val legR = 8.2f * limb
-        val legX = halfW * 0.46f
         for (side in floatArrayOf(-1f, 1f)) {
-            out += capsule(floatArrayOf(side * legX, 7f, 0f), floatArrayOf(side * legX, hip - 2f, 0f), legR * 0.9f, legR) to Material(Material.SOLID, PANTS)
-            out += ellipsoid(floatArrayOf(side * legX, 4.5f, 3.5f), floatArrayOf(legR * 1.05f, 4.8f, legR * 1.55f)) to Material(Material.SOLID, SHOES)
+            val x = side * f.legX
+            // Up inside the shirt or trousers, so nothing shows where they join.
+            val top = if (f.girl) f.hem + 3f else f.crotch + 4f * f.t
+            out += leg(x, top, f) to pants
+            out += shoe(x, f) to shoes
+
+            val from = floatArrayOf(side * f.shoulder[0], f.shoulder[1], f.shoulder[2])
+            val to = floatArrayOf(side * f.hand[0], f.hand[1], f.hand[2])
+            out += capsule(from, to, f.armR * 1.05f, f.armR * 0.95f) to shirt
+            out += ellipsoid(to, floatArrayOf(f.handR, f.handR, f.handR)) to shirt
         }
 
-        // Arms hang slightly away from the body; hands are skin-coloured balls.
-        val armR = 5.6f * limb
-        for (side in floatArrayOf(-1f, 1f)) {
-            val top = floatArrayOf(side * (halfW * 0.96f), shoulder - 6f, 0f)
-            val hand = floatArrayOf(side * (halfW + armR + 4f), shoulder - 6f - 42f * t, 1f)
-            out += capsule(top, hand, armR * 1.08f, armR) to Material(Material.SOLID, shirt)
-            out += ellipsoid(floatArrayOf(hand[0], hand[1] - armR * 0.6f, hand[2]), floatArrayOf(armR * 1.15f, armR * 1.2f, armR * 1.15f)) to Material(Material.SOLID, skin)
-        }
-
-        // A soft round shadow on the floor, drawn without lighting.
-        val r = halfW * 2.2f
-        val pos = floatArrayOf(-r, 0.2f, -r, -r, 0.2f, r, r, 0.2f, r, -r, 0.2f, -r, r, 0.2f, r, r, 0.2f, -r)
+        // A soft oval shadow on the floor, drawn without lighting.
+        val rx = 28f * f.limb
+        val rz = 22f * f.limb
+        val pos = floatArrayOf(-rx, 0.2f, -rz, -rx, 0.2f, rz, rx, 0.2f, rz, -rx, 0.2f, -rz, rx, 0.2f, rz, rx, 0.2f, -rz)
         val nrm = FloatArray(18) { if (it % 3 == 1) 1f else 0f }
         val uv = floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f, 0f, 0f, 1f, 1f, 1f, 0f)
-        out += Mesh(pos, nrm, uv) to Material(Material.SHADOW, 0x48000000, SHADOW_TEX, cull = false, lit = false)
+        out += Mesh(pos, nrm, uv) to Material(Material.SHADOW, 0x40000000, SHADOW_TEX, cull = false, lit = false)
         return out
     }
+
+    /** A boy's shirt: straight down from round shoulders to the hips, with a flat hem. */
+    private fun shirt(f: Frame): Mesh {
+        val r = f.chest
+        val rings = ArrayList<Ring>()
+        rings += Ring(f.hem - 0.5f, 0f, 0f)
+        rings += Ring(f.hem - 0.5f, r * 0.94f, r * DEPTH * 0.94f)
+        rings += Ring(f.hem, r, r * DEPTH)
+        // A little fuller at the middle on a heavy Mii.
+        val belly = 1f + 0.1f * (f.wd - 1f).coerceAtLeast(0f)
+        rings += Ring(f.hem + (f.shoulderLine - f.hem) * 0.45f, r * belly, r * DEPTH * belly)
+        rings += Ring(f.shoulderLine, r, r * DEPTH)
+        dome(rings, f.shoulderLine, r, f.collar)
+        return lathe(rings)
+    }
+
+    /** A girl's tunic: narrow at the shoulders, flaring in straight lines to a wide hem. */
+    private fun tunic(f: Frame): Mesh {
+        val rings = ArrayList<Ring>()
+        rings += Ring(f.hem - 0.4f, 0f, 0f)
+        rings += Ring(f.hem - 0.4f, f.tunicHem * 0.95f, f.tunicHem * DEPTH * 0.95f)
+        rings += Ring(f.hem, f.tunicHem, f.tunicHem * DEPTH)
+        for (k in 1..4) {
+            val y = f.hem + (f.tunicTopY - f.hem) * k / 4f
+            val r = f.tunicHem + (f.tunicTop - f.tunicHem) * k / 4f
+            rings += Ring(y, r, r * DEPTH)
+        }
+        dome(rings, f.tunicTopY, f.tunicTop, f.collar)
+        return lathe(rings)
+    }
+
+    /** Rounds the top of a shirt over, from [r] wide at [from] to a point at [top], like a shoulder. */
+    private fun dome(rings: MutableList<Ring>, from: Float, r: Float, top: Float) {
+        val steps = 7
+        for (k in 1..steps) {
+            val a = Math.PI / 2 * k / steps
+            val w = r * cos(a).toFloat()
+            rings += Ring(from + (top - from) * sin(a).toFloat(), w, w * DEPTH)
+        }
+    }
+
+    /**
+     * A boy's trousers above the legs: as wide as the shirt at the top, narrowing a little to where
+     * the legs leave them, so the legs' outsides carry straight on; only a notch shows between them.
+     */
+    private fun trousers(f: Frame): Mesh {
+        val top = f.chest * 0.985f
+        val seat = f.seat
+        val rings = ArrayList<Ring>()
+        fun ring(y: Float, w: Float) { rings += Ring(y, w, w * DEPTH) }
+        ring(f.crotch - 0.9f, 0f)
+        ring(f.crotch - 0.7f, seat * 0.5f)
+        ring(f.crotch - 0.2f, seat * 0.82f)
+        ring(f.crotch + 0.8f, seat * 0.96f)
+        ring(f.crotch + 2.2f, seat)
+        ring(f.hem - 1f, top)
+        ring(f.hem + 1f, top)
+        ring(f.hem + 1.5f, 0f)
+        return lathe(rings)
+    }
+
+    /** A leg, from inside the shoe up to [top]: a thick thigh narrowing to a slim calf and ankle. */
+    private fun leg(x: Float, top: Float, f: Frame): Mesh {
+        val foot = f.footTop
+        val length = f.crotch - foot
+        val rings = ArrayList<Ring>()
+        fun ring(y: Float, r: Float) { rings += Ring(y, r, r, x, 0f) }
+        ring(foot - 1.5f, 0f)
+        ring(foot - 1.2f, f.ankle * 0.7f)
+        ring(foot - 0.5f, f.ankle * 0.95f)
+        ring(foot, f.ankle)
+        ring(foot + 0.5f * length, f.knee)
+        ring(foot + 0.82f * length, f.legTop * 0.96f)
+        ring(f.crotch, f.legTop)
+        ring(top, f.legTop)
+        ring(top + 0.3f, 0f)
+        return lathe(rings, 24)
+    }
+
+    /** A rounded shoe, flat underneath and a little longer than it is wide, poking out in front. */
+    private fun shoe(x: Float, f: Frame): Mesh {
+        val w = 5.5f * f.limb
+        val d = 7f * f.limb
+        val h = f.footTop + 0.6f
+        val z = 1.8f
+        val profile = floatArrayOf(0f, 0f, 0f, 0.86f, 0.12f, 0.98f, 0.4f, 1f, 0.68f, 0.93f, 0.88f, 0.7f, 0.97f, 0.42f, 1f, 0f)
+        val rings = ArrayList<Ring>()
+        for (k in 0 until profile.size / 2) rings += Ring(h * profile[k * 2], w * profile[k * 2 + 1], d * profile[k * 2 + 1], x, z)
+        return lathe(rings, 24)
+    }
+
+    /** Front to back over side to side, for the shirt. */
+    private const val DEPTH = 0.8f
 
     private val SHADOW_TEX: GxTexture by lazy {
         val n = 64
@@ -105,7 +235,9 @@ internal object MiiBody {
             val dx = (x + 0.5f) / n * 2f - 1f
             val dy = (y + 0.5f) / n * 2f - 1f
             val v = (1f - sqrt(dx * dx + dy * dy)).coerceIn(0f, 1f)
-            val i = (v * v * (3f - 2f * v) * 255f).toInt()
+            // Solid in the middle, fading only at the rim, like the Wii's.
+            val e = (v * 2.2f).coerceAtMost(1f)
+            val i = (e * e * (3f - 2f * e) * 255f).toInt()
             px[y * n + x] = (0xFF shl 24) or (i shl 16) or (i shl 8) or i
         }
         GxTexture(n, n, px)
@@ -113,7 +245,7 @@ internal object MiiBody {
 
     private class Ring(val y: Float, val rx: Float, val rz: Float, val x: Float = 0f, val z: Float = 0f)
 
-    private const val SEGMENTS = 28
+    private const val SEGMENTS = 32
 
     /** A surface of revolution through [rings] (bottom to top), elliptical in cross-section. */
     private fun lathe(rings: List<Ring>, segments: Int = SEGMENTS): Mesh {

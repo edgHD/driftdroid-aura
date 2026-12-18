@@ -17,6 +17,8 @@ internal class Material(
     val tex: GxTexture? = null,
     val cull: Boolean = true,
     val lit: Boolean = true,
+    /** How strong a white highlight it takes where the light glances off towards the camera; 0 for none. */
+    val shine: Float = 0f,
 ) {
     val blend: Boolean get() = kind == MASK || kind == NOSELINE || kind == GLASSES || kind == SHADOW
 
@@ -67,6 +69,7 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
     private var centerY = h / 2f
 
     private val light = floatArrayOf(-0.35f, 0.45f, 0.82f)
+    private val camera = FloatArray(3)
     private var ambient = 0.62f
     private var diffuse = 0.5f
 
@@ -102,6 +105,7 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
         val ux = -rz * fy
         val uy = rz * fx - rx * fz
         val uz = rx * fy
+        eye.copyInto(camera)
         view[0] = rx; view[1] = 0f; view[2] = rz
         view[4] = ux; view[5] = uy; view[6] = uz
         view[8] = -fx; view[9] = -fy; view[10] = -fz
@@ -128,6 +132,7 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
     private val lu = FloatArray(3)
     private val lv = FloatArray(3)
     private val ll = FloatArray(3)
+    private val ls = FloatArray(3)
 
     /** Draws [mesh], placed in the world by [model] (row-major 3x4, null for as-is). */
     fun draw(mesh: Mesh, mat: Material, model: FloatArray? = null) {
@@ -166,8 +171,24 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
                     val nl = sqrt(tx * tx + ty * ty + tz * tz).coerceAtLeast(1e-6f)
                     val d = (tx * light[0] + ty * light[1] + tz * light[2]) / nl
                     ll[k] = min(1f, ambient + diffuse * max(0f, d))
+                    ls[k] = if (mat.shine > 0f) {
+                        // Blinn-Phong: the normal against the half-way vector between light and eye.
+                        val ex = camera[0] - wx
+                        val ey = camera[1] - wy
+                        val ez = camera[2] - wz
+                        val el = sqrt(ex * ex + ey * ey + ez * ez).coerceAtLeast(1e-6f)
+                        val hx = light[0] + ex / el
+                        val hy = light[1] + ey / el
+                        val hz = light[2] + ez / el
+                        val hl = sqrt(hx * hx + hy * hy + hz * hz).coerceAtLeast(1e-6f)
+                        val nh = (tx * hx + ty * hy + tz * hz) / (nl * hl)
+                        if (nh > 0f) mat.shine * Math.pow(nh.toDouble(), SHININESS).toFloat() else 0f
+                    } else {
+                        0f
+                    }
                 } else {
                     ll[k] = 1f
+                    ls[k] = 0f
                 }
                 if (uv != null) {
                     lu[k] = uv[c * 2]
@@ -228,6 +249,8 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
         val u0 = lu[0] * iw0; val ua = lu[a] * iwa; val ub = lu[b] * iwb
         val v0 = lv[0] * iw0; val va = lv[a] * iwa; val vb = lv[b] * iwb
         val l0 = ll[0] * iw0; val la = ll[a] * iwa; val lb = ll[b] * iwb
+        val shiny = mat.shine > 0f
+        val s0 = ls[0] * iw0; val sa = ls[a] * iwa; val sb = ls[b] * iwb
         val kr = ((mat.color ushr 16) and 0xFF) / 255f
         val kg = ((mat.color ushr 8) and 0xFF) / 255f
         val kb = (mat.color and 0xFF) / 255f
@@ -282,6 +305,10 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
                         // Alpha compare: GREATER 0. A fragment that fails writes nothing.
                         if (al > 0f) {
                             r *= lit; g *= lit; bl *= lit
+                            if (shiny) {
+                                val sp = (b0 * s0 + ba * sa + bb * sb) * pz
+                                r += sp; g += sp; bl += sp
+                            }
                             if (blend) {
                                 val keep = (1f - al) / 255f
                                 val d = color[i]
@@ -353,6 +380,9 @@ internal class Raster(val width: Int, val height: Int, private val ss: Int = 2) 
 
     companion object {
         private val SCRATCH = ThreadLocal.withInitial { Scratch() }
+
+        /** How tight a highlight is: higher, smaller and sharper. */
+        private const val SHININESS = 14.0
 
         private val IDENTITY = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f)
 

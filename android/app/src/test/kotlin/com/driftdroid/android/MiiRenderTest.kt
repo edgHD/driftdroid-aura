@@ -193,7 +193,7 @@ class MiiRenderTest {
             "beard" to MiiRenderer.Focus.BEARD to MiiLook.BEARD,
             "mole" to MiiRenderer.Focus.MOLE to MiiLook.MOLE,
             "hair" to MiiRenderer.Focus.HEAD to MiiLook.HAIR,
-            "face" to MiiRenderer.Focus.FACE to MiiLook.FACE_TEX,
+            "face" to MiiRenderer.Focus.HEAD to (MiiLook.HAIR or MiiLook.FACE_TEX),
         )
         for ((pair, part) in tiles) {
             val (label, focus) = pair
@@ -217,6 +217,25 @@ class MiiRenderTest {
             for (y in 0 until 96) System.arraycopy(px, y * 96, sheet, (oy + y) * 12 * 96 + ox, 96)
         }
         png(sheet, 12 * 96, 6 * 96, File(out, "sheet-hair.png"))
+        // Every eyebrow, eye and face shape as the editor's pickers draw them.
+        val plain = MiiLook.of(Mii.blank())
+        contactSheet(File(out, "sheet-brows.png"), 8, 24, 128) { renderer.part(plain.only(MiiLook.BROWS).copy(browType = it), MiiRenderer.Focus.BROWS, 128) }
+        contactSheet(File(out, "sheet-eyes.png"), 8, 48, 128) { renderer.part(plain.only(MiiLook.EYES).copy(eyeType = it), MiiRenderer.Focus.EYES, 128) }
+        contactSheet(File(out, "sheet-faces.png"), 8, 8, 128) { renderer.part(plain.only(MiiLook.HAIR).copy(faceline = it), MiiRenderer.Focus.HEAD, 128) }
+        contactSheet(File(out, "sheet-faces-whole.png"), 8, 8, 128) { renderer.head(plain.copy(faceline = it), 128) }
+        contactSheet(File(out, "sheet-features.png"), 6, 12, 128) { renderer.part(plain.only(MiiLook.HAIR or MiiLook.FACE_TEX).copy(faceTex = it), MiiRenderer.Focus.HEAD, 128) }
+        // A boy and a girl at the average build, then the extremes of height and weight.
+        val girl = plain.copy(girl = true, hair = 12)
+        val builds = listOf(64 to 64, 0 to 64, 127 to 64, 64 to 0, 64 to 127, 0 to 127, 127 to 0)
+        for ((name, who) in listOf("boy" to plain, "girl" to girl)) {
+            contactSheet(File(out, "sheet-body-$name.png"), builds.size, builds.size, 160, 300) { renderer.body(who.copy(height = builds[it].first, weight = builds[it].second), 160, 300) }
+        }
+        contactSheet(File(out, "pair.png"), 2, 2, 200, 300) { renderer.body(if (it == 0) plain else girl, 200, 300) }
+        contactSheet(File(out, "pair-large.png"), 2, 2, 420, 640) { renderer.body((if (it == 0) plain else girl).copy(favorite = 0), 420, 640) }
+        contactSheet(File(out, "sheet-bust.png"), 4, 4, 220, 270) {
+            val who = if (it % 2 == 0) plain else girl
+            renderer.bust(who.copy(weight = if (it < 2) 64 else 127), 220, 270, yaw = if (it == 3) 30f else 0f)
+        }
         println("face texture eye centre: ${FaceMask.eyeCenter(base).toList()}")
         for ((archive, index) in listOf(
             RflResources.Archive.EYEBROW to 6, RflResources.Archive.EYE to 2, RflResources.Archive.MOUTH to 23,
@@ -225,6 +244,27 @@ class MiiRenderTest {
             val t = res.texture(archive, index)
             png(t.texels, t.width, t.height, File(out, "tex-${archive.name.lowercase()}-$index.png"))
         }
+    }
+
+    /** [count] pictures of [pw] x [ph] pixels, [cols] to a row, each on a grey square with a gap. */
+    private fun contactSheet(file: File, cols: Int, count: Int, pw: Int, ph: Int = pw, draw: (Int) -> IntArray) {
+        val rows = (count + cols - 1) / cols
+        val w = cols * (pw + 8)
+        val h = rows * (ph + 8)
+        val sheet = IntArray(w * h) { 0xFFFFFFFF.toInt() }
+        for (i in 0 until count) {
+            val pic = draw(i)
+            val ox = (i % cols) * (pw + 8) + 4
+            val oy = (i / cols) * (ph + 8) + 4
+            for (y in 0 until ph) for (x in 0 until pw) {
+                val c = pic[y * pw + x]
+                val a = c ushr 24
+                // Over a tile-like grey, so the edges show where a picture is cut.
+                fun mix(s: Int) = (s * a + 0xE4 * (255 - a)) / 255
+                sheet[(oy + y) * w + ox + x] = (0xFF shl 24) or (mix(c ushr 16 and 0xFF) shl 16) or (mix(c ushr 8 and 0xFF) shl 8) or mix(c and 0xFF)
+            }
+        }
+        png(sheet, w, h, file)
     }
 
     /** A plain RGBA PNG: unit tests run against android.jar, which has no image encoder. */

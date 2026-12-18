@@ -12,7 +12,7 @@ import kotlin.math.atan
  */
 internal class MiiRenderer(val res: RflResources) {
     /** What a close-up looks at. */
-    enum class Focus { HEAD, FACE, BROWS, EYES, NOSE, MOUTH, GLASSES, MUSTACHE, BEARD, MOLE }
+    enum class Focus { HEAD, BROWS, EYES, NOSE, MOUTH, GLASSES, MUSTACHE, BEARD, MOLE }
 
     private val masks =
         object : LinkedHashMap<List<Any>, GxTexture>(32, 0.75f, true) {
@@ -56,34 +56,61 @@ internal class MiiRenderer(val res: RflResources) {
         lights(r)
         val top = MiiBody.TALLEST
         val aspect = width.toFloat() / height
-        // Fit the tallest Mii top to bottom, and the widest side to side on narrow pictures.
-        val halfY = maxOf(top / 2f + 6f, 70f / aspect)
+        // Fit the tallest Mii top to bottom, and the widest (arms out on a heavy one) side to side.
+        val halfY = maxOf(top / 2f + 6f, 56f / aspect)
         val distance = 900f
         val center = floatArrayOf(0f, top / 2f - 2f, 0f)
-        r.lookAt(floatArrayOf(0f, center[1] + 40f, distance), center, fov(halfY, distance))
+        // From a little above, as the Wii shows them: the tops of the shoes and the shadow show.
+        r.lookAt(floatArrayOf(0f, center[1] + 130f, distance), center, fov(halfY, distance))
+        drawWhole(r, head, look, yaw)
+        return r.pixels()
+    }
+
+    /**
+     * The head and shoulders, [width] x [height], as the Wii's editor shows a Mii while its face
+     * is worked on. Every hairstyle fits; a picture [BUST_ASPECT] wide wastes no space.
+     */
+    fun bust(look: MiiLook, width: Int, height: Int, yaw: Float = 0f, ss: Int = 2): IntArray {
+        val head = MiiHead.build(res, look, mask(look, if (maxOf(width, height) >= 220) 512 else 256))
+        val r = Raster(width, height, ss)
+        lights(r)
+        val chin = MiiBody.neck(look)
+        val center = floatArrayOf(0f, chin + (BUST_ABOVE - BUST_BELOW) / 2f, 0f)
+        val half = maxOf((BUST_ABOVE + BUST_BELOW) / 2f, HEAD_HALF_WIDE * height / width)
+        // Level with the face, so the head looks just as it does on its own.
+        r.lookAt(floatArrayOf(0f, chin + HEAD_CENTER_Y, HEAD_DISTANCE), center, fov(half, HEAD_DISTANCE))
+        drawWhole(r, head, look, yaw)
+        return r.pixels()
+    }
+
+    /** The body, with the head on it, turned [yaw] degrees about the Mii's middle. */
+    private fun drawWhole(r: Raster, head: MiiHead, look: MiiLook, yaw: Float) {
         val turn = about(floatArrayOf(0f, 0f, 0f), yaw, 0f)
         for ((mesh, mat) in MiiBody.build(look)) r.draw(mesh, mat, turn)
-        val place = Raster.then(Raster.place(t = floatArrayOf(0f, MiiBody.neck(look) - 3f, 1.5f)), turn)
+        val place = Raster.then(Raster.place(t = floatArrayOf(0f, MiiBody.neck(look), 1.5f)), turn)
         head.drawInto(r, place)
-        return r.pixels()
     }
 
     /**
      * One part close up on a blank head: the same face line and skin, with only what
      * [look].parts allows drawn. [focus] picks where the camera looks and how close.
+     *
+     * Without its hair a head is cut off flat above the forehead, so a close-up without hair is
+     * drawn on the bald style's scalp instead: round all over, like a real head.
      */
     fun part(look: MiiLook, focus: Focus, size: Int, ss: Int = 2): IntArray {
-        val head = MiiHead.build(res, look, mask(look, 256))
+        val shown = if (look.has(MiiLook.HAIR)) look else look.copy(hair = BALD, hairFlip = false)
+        val head = MiiHead.build(res, shown, mask(shown, 256))
         val r = Raster(size, size, ss)
         lights(r)
         val target: FloatArray
         val half: Float
         when (focus) {
             Focus.HEAD -> { target = floatArrayOf(0f, HEAD_CENTER_Y, 0f); half = HEAD_HALF }
-            Focus.FACE -> { target = floatArrayOf(0f, 26f, 10f); half = 33f }
-            // Wide enough for both brows, and aimed below them: above them a bald head soon ends.
-            Focus.BROWS -> { target = point(head, FaceMask.browCenter(look), 32f, 38f).also { it[1] -= 5f }; half = 19f }
-            Focus.EYES -> { target = point(head, FaceMask.eyeCenter(look), 32f, 34f); half = 16f }
+            // Wide enough for the widest pair, with room to spare at the sides; aimed a little
+            // below them, where the head is still wide enough to fill the corners.
+            Focus.BROWS -> { target = point(head, FaceMask.browCenter(look), 32f, 38f).also { it[1] -= 6.5f }; half = 23f }
+            Focus.EYES -> { target = point(head, FaceMask.eyeCenter(look), 32f, 34f); half = 20f }
             Focus.MOUTH -> { target = point(head, FaceMask.mouthCenter(look), 32f, 18f); half = 13f }
             Focus.MUSTACHE -> { target = point(head, FaceMask.mustacheCenter(look), 32f, 16f); half = 14f }
             Focus.MOLE -> { target = point(head, FaceMask.moleCenter(look), null, 26f); half = 15f }
@@ -116,12 +143,23 @@ internal class MiiRenderer(val res: RflResources) {
     }
 
     companion object {
+        /** The hairstyle with no hair: its scalp rounds off the top of the head. */
+        private const val BALD = 30
+
         /** Middle of every hairstyle on every face, and how far up and down to show. */
         const val HEAD_CENTER_Y = 33f
         const val HEAD_HALF = 47f
 
         /** How far either side the widest hairstyle (and a head turned side-on) reaches. */
         private const val HEAD_HALF_WIDE = 40f
+
+        /** A bust shows this far above the chin (the tallest hair) and below it (shoulders and chest). */
+        private const val BUST_ABOVE = 76f
+        private const val BUST_BELOW = 30f
+
+        /** Width over height of a bust picture with no empty space at the sides. */
+        const val BUST_ASPECT = HEAD_HALF_WIDE * 2f / (BUST_ABOVE + BUST_BELOW)
+
         private const val HEAD_DISTANCE = 300f
         private const val AMBIENT = 0.6f
         private const val DIFFUSE = 0.5f

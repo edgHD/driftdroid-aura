@@ -251,7 +251,12 @@ internal class MiiEditorPage(
      */
     private fun blank(parts: Int): MiiLook {
         val b = BLANK
-        return MiiLook.of(mii, parts).copy(
+        val look = MiiLook.of(mii, parts)
+        // Leave out what a close-up never shows (the build, and the hair when it isn't drawn), so
+        // pictures that look the same are one picture in the cache.
+        val bare = if (look.has(MiiLook.HAIR)) look else look.copy(hair = 0, hairColor = 0, hairFlip = false)
+        return bare.copy(
+            height = b.height, weight = b.weight, girl = false,
             browScale = b.browScale, browRotate = b.browRotate, browX = b.browX, browY = b.browY,
             eyeScale = b.eyeScale, eyeRotate = b.eyeRotate, eyeX = b.eyeX, eyeY = b.eyeY,
             noseScale = b.noseScale, noseY = b.noseY, mouthScale = b.mouthScale, mouthY = b.mouthY,
@@ -438,9 +443,10 @@ internal class MiiEditorPage(
     }
 
     private fun faceTab() {
-        picker("Face shape", 8, { mii.faceShape }, { mii.faceShape = it }, MiiLook.NONE, Focus.FACE) { l, i -> l.copy(faceline = i) }
+        // With the Mii's own hair: a face shape is mostly its outline, and hair frames it.
+        picker("Face shape", 8, { mii.faceShape }, { mii.faceShape = it }, MiiLook.HAIR, Focus.HEAD) { l, i -> l.copy(faceline = i) }
         swatches("Skin tone", RflColors.SKIN, { mii.skinColor }, { mii.skinColor = it })
-        picker("Features and makeup", 12, { mii.facialFeature }, { mii.facialFeature = it }, MiiLook.FACE_TEX, Focus.FACE, noneFirst = true) { l, i ->
+        picker("Features and makeup", 12, { mii.facialFeature }, { mii.facialFeature = it }, MiiLook.HAIR or MiiLook.FACE_TEX, Focus.HEAD, noneFirst = true) { l, i ->
             l.copy(faceTex = i)
         }
     }

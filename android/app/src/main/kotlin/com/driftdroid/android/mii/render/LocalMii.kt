@@ -60,14 +60,12 @@ internal object LocalMii {
         }
 }
 
-/** Width over height of the space a head needs, any hairstyle: see [MiiRenderer.head]. */
-private const val HEAD_ASPECT = 40f / 47f
-
 /**
- * A Mii drawn live from its own data: the head, or ([body]) the whole Mii standing. Every [show]
- * redraws it on a background thread; while one drawing is under way, later changes wait and only
- * the newest is drawn next, so it keeps up with a held button or a dragged slider. Drag sideways to
- * turn it; double-tap to face it forwards again.
+ * A Mii drawn live from its own data: head and shoulders, as the Wii's editor shows it while the
+ * face is worked on, or ([body]) the whole Mii standing. Every [show] redraws it on a background
+ * thread; while one drawing is under way, later changes wait and only the newest is drawn next, so
+ * it keeps up with a held button or a dragged slider. Drag sideways to turn it; double-tap to face
+ * it forwards again.
  */
 @SuppressLint("ViewConstructor")
 internal class MiiRenderView(context: Context) : View(context) {
@@ -158,9 +156,9 @@ internal class MiiRenderView(context: Context) : View(context) {
         val scale = min(1f, (if (body) 640f else 560f) / max(width, height))
         val w = max(1, (width * scale).toInt())
         val h = max(1, (height * scale).toInt())
-        // A head is taller than it is wide: never draw it wider than that, or it only adds empty space.
-        val hw = min(w, (h * HEAD_ASPECT).toInt())
-        val hh = min(h, (w / HEAD_ASPECT).toInt().coerceAtLeast(hw))
+        // A bust is taller than it is wide: never draw it wider than that, or it only adds empty space.
+        val hw = min(w, (h * MiiRenderer.BUST_ASPECT).toInt())
+        val hh = min(h, (w / MiiRenderer.BUST_ASPECT).toInt().coerceAtLeast(hw))
         val turn = yaw
         val asBody = body
         val ss = if (dragging) 1 else 2
@@ -172,7 +170,7 @@ internal class MiiRenderView(context: Context) : View(context) {
                     if (asBody) {
                         Bitmap.createBitmap(r.body(l, w, h, turn, ss), w, h, Bitmap.Config.ARGB_8888)
                     } else {
-                        Bitmap.createBitmap(r.head(l, hw, hh, turn, 0f, ss), hw, hh, Bitmap.Config.ARGB_8888)
+                        Bitmap.createBitmap(r.bust(l, hw, hh, turn, ss), hw, hh, Bitmap.Config.ARGB_8888)
                     }
                 }.getOrNull()
             post {
