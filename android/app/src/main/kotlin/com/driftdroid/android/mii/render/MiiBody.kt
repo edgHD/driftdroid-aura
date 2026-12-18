@@ -9,7 +9,8 @@ import kotlin.math.sqrt
  * The body a Mii's head sits on, in the Wii's style: a shirt in the favourite colour with long
  * sleeves and round hands of the same colour, the arms held out a little, dark grey trousers on
  * thin legs with rounded shoes, and a soft shadow underfoot. A boy's shirt ends at the hips over
- * round-bottomed trousers; a girl's flares out into a tunic that reaches the tops of her legs.
+ * round-bottomed trousers; a girl's flares out into a tunic that reaches the tops of her legs. A
+ * Mii marked as a favourite wears red trousers and shoes, as on the Wii.
  *
  * Drawn here from plain shapes (nothing is taken from a game), to proportions measured off the
  * Wii's own Miis: at the average build the head is a little under half the Mii's height.
@@ -20,6 +21,8 @@ import kotlin.math.sqrt
 internal object MiiBody {
     private const val PANTS = 0xFF41444F.toInt()
     private const val SHOES = 0xFF373943.toInt()
+    private const val FAVORITE_PANTS = 0xFF96241E.toInt()
+    private const val FAVORITE_SHOES = 0xFF601C1A.toInt()
 
     /** How glossy the clothes are: the Wii's Miis have a soft sheen. */
     private const val SHEEN = 0.22f
@@ -105,8 +108,8 @@ internal object MiiBody {
     fun build(look: MiiLook): List<Pair<Mesh, Material>> {
         val f = Frame(look)
         val shirt = Material(Material.SOLID, RflColors.pick(RflColors.FAVORITE, look.favorite), shine = SHEEN)
-        val pants = Material(Material.SOLID, PANTS, shine = SHEEN)
-        val shoes = Material(Material.SOLID, SHOES, shine = SHOE_SHEEN)
+        val pants = Material(Material.SOLID, if (look.favoriteMii) FAVORITE_PANTS else PANTS, shine = SHEEN)
+        val shoes = Material(Material.SOLID, if (look.favoriteMii) FAVORITE_SHOES else SHOES, shine = SHOE_SHEEN)
         val out = ArrayList<Pair<Mesh, Material>>()
 
         out += (if (f.girl) tunic(f) else shirt(f)) to shirt

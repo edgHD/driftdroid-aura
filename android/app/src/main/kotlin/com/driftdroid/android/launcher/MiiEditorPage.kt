@@ -1,10 +1,13 @@
 package com.driftdroid.android.launcher
 
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -36,9 +39,9 @@ import kotlin.random.Random
  * Edits one Mii, or makes a new one. The Mii stays in view - on top on a phone held upright, on
  * the left otherwise - drawn on this device from the game's own parts, and redrawn the moment
  * anything changes; drag it to turn it. Each tab picks a part from pictures of that part alone on a
- * blank head, a page at a time, with its colours under it. The move pad beside the Mii (and the
- * sliders under the parts) moves, sizes and tilts the part. Saving writes that one slot of the Mii
- * file back (with a backup), and renames any license that races as this Mii.
+ * blank head, a page at a time. The arrows beside the Mii move, size and tilt the part, and its
+ * colours sit by the Mii too: under it upright, under the arrows sideways. Saving writes that one
+ * slot of the Mii file back (with a backup), and renames any license that races as this Mii.
  */
 internal class MiiEditorPage(
     host: ModePickerActivity,
@@ -68,18 +71,25 @@ internal class MiiEditorPage(
     private lateinit var pad: MovePad
     private lateinit var padHint: TextView
     private lateinit var controls: LinearLayout
+
+    /** The open tab's colours, kept by the Mii rather than with the parts. */
+    private lateinit var colorBox: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var tabStrip: TabStrip
 
-    /** What the open tab needs brought up to date after any change: pictures, sliders, swatches. */
+    /** What the open tab needs brought up to date after any change: pictures and swatches. */
     private val syncers = ArrayList<() -> Unit>()
     private var padAxes = 0
+
+    /** False while the birthday boxes hold a date that doesn't exist: saving waits until it does. */
+    private var birthdayOk = true
 
     private class Tab(val label: String, val body: Boolean = false, val build: () -> Unit)
 
     private val tabs: List<Tab> =
         listOf(
-            Tab(T("Info")) { infoTab() },
+            // The whole Mii here too, so a favourite's red trousers show.
+            Tab(T("Info"), body = true) { infoTab() },
             Tab(T("Body"), body = true) { bodyTab() },
             Tab(T("Face")) { faceTab() },
             Tab(T("Hair")) { hairTab() },
@@ -119,10 +129,13 @@ internal class MiiEditorPage(
         controls.setPadding(gutter, dp(4f), gutter, dp(32f))
         scroll = ScrollView(context)
         scroll.addView(controls, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        colorBox = Lx.vbox(context)
+        colorBox.visibility = View.GONE
 
         val root: View
         if (compact) {
-            // Upright phone: the Mii on top with the move pad beside it; the parts scroll under them.
+            // Upright phone: the Mii on top with the move pad beside it and the colours under both;
+            // the parts scroll below.
             columns = 4
             rows = 3
             val column = Lx.vbox(context)
@@ -136,13 +149,16 @@ internal class MiiEditorPage(
             side.addView(padHint, Lx.lp(context, top = 6f))
             top.addView(side, Lx.lp(context, 0f, -2f, 1f, start = 12f))
             column.addView(top)
+            colorBox.setPadding(gutter, 0, gutter, dp(12f))
+            column.addView(colorBox)
             column.addView(tabStrip.view, Lx.lp(context).apply { marginStart = dp(4f) })
             column.addView(Lx.divider(context))
             column.addView(scroll, Lx.lp(context, -1f, 0f, 1f))
             root = column
             tilePx = min(256, ((config.screenWidthDp - 40f) / columns * density).toInt())
         } else {
-            // Sideways or a big screen: the Mii on the left, the move pad beside it, the parts on the right.
+            // Sideways or a big screen: the Mii on the left, the move pad and colours beside it, the
+            // parts on the right.
             val stageDp = min(300, max(180, config.screenHeightDp - 140)).toFloat()
             val row = Lx.hbox(context, Gravity.TOP)
             val left = Lx.vbox(context)
@@ -153,6 +169,7 @@ internal class MiiEditorPage(
             val side = Lx.vbox(context)
             side.addView(pad)
             side.addView(padHint, Lx.lp(context, top = 6f))
+            side.addView(colorBox, Lx.lp(context, top = 16f, bottom = 16f))
             row.addView(ScrollView(context).apply { addView(side) }, Lx.lp(context, 176f, -1f, start = 14f))
             val right = Lx.vbox(context)
             right.addView(tabStrip.view, Lx.lp(context).apply { marginStart = dp(4f) })
@@ -209,6 +226,9 @@ internal class MiiEditorPage(
     private fun selectTab(index: Int) {
         syncers.clear()
         controls.removeAllViews()
+        colorBox.removeAllViews()
+        colorBox.visibility = View.GONE
+        birthdayOk = true
         padAxes = 0
         pad.set(emptyList())
         preview.body = tabs[index].body
@@ -256,7 +276,7 @@ internal class MiiEditorPage(
         // pictures that look the same are one picture in the cache.
         val bare = if (look.has(MiiLook.HAIR)) look else look.copy(hair = 0, hairColor = 0, hairFlip = false)
         return bare.copy(
-            height = b.height, weight = b.weight, girl = false,
+            height = b.height, weight = b.weight, girl = false, favoriteMii = false,
             browScale = b.browScale, browRotate = b.browRotate, browX = b.browX, browY = b.browY,
             eyeScale = b.eyeScale, eyeRotate = b.eyeRotate, eyeX = b.eyeX, eyeY = b.eyeY,
             noseScale = b.noseScale, noseY = b.noseY, mouthScale = b.mouthScale, mouthY = b.mouthY,
@@ -310,24 +330,19 @@ internal class MiiEditorPage(
         controls.addView(pager)
     }
 
+    /** A part's colours, by the Mii: under it on a phone held upright, under the move pad otherwise. */
     private fun swatches(label: String, palette: IntArray, get: () -> Int, set: (Int) -> Unit, names: List<String>? = null) {
-        section(label)
+        colorBox.addView(Lx.label(context, label, Lx.MUTED, 11f), Lx.lp(context, top = if (colorBox.childCount == 0) 0f else 12f, bottom = 8f))
         val row = Swatches(context, palette, get, { if (get() != it) { set(it); changed() } }, names)
         syncers += { row.sync() }
-        controls.addView(row)
+        colorBox.addView(row)
+        colorBox.visibility = View.VISIBLE
     }
 
-    /** The move pad for this tab, and the same moves as sliders under the parts. */
+    /** The move pad's arrows for this tab. */
     private fun moves(vararg axes: Axis, toggle: MovePad.Toggle? = null) {
         pad.set(axes.toList(), toggle)
         padAxes = axes.size
-        if (axes.isEmpty()) return
-        section("Adjust")
-        for (axis in axes) {
-            val s = CompactSlider(context, axis) { changed() }
-            syncers += { s.sync() }
-            controls.addView(s)
-        }
     }
 
     private fun axis(
@@ -383,31 +398,86 @@ internal class MiiEditorPage(
     private fun field(label: String, hint: String, get: () -> String, set: (String) -> Unit) {
         section(label)
         val input = Lx.textField(context, hint, get(), Mii.NAME_CHARS)
+        watch(input) { text ->
+            if (text != get()) {
+                set(text)
+                changed()
+            }
+        }
+        controls.addView(input)
+    }
+
+    private fun watch(input: EditText, onText: (String) -> Unit) =
         input.addTextChangedListener(
             object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
 
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
 
-                override fun afterTextChanged(s: Editable?) {
-                    val text = s?.toString().orEmpty()
-                    if (text != get()) {
-                        set(text)
-                        changed()
-                    }
-                }
+                override fun afterTextChanged(s: Editable?) = onText(s?.toString().orEmpty())
             },
         )
-        controls.addView(input)
+
+    /**
+     * The birthday, typed: a day and a month, or neither. The line under the boxes says the date it
+     * read, or what's wrong with it; the Mii only takes a date that exists.
+     */
+    private fun birthday() {
+        section("Birthday")
+        val row = Lx.hbox(context, Gravity.TOP)
+        val day = numberBox(row, "Day", "1-31", mii.birthDay, end = 12f)
+        val month = numberBox(row, "Month", "1-12", mii.birthMonth)
+        day.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NEXT
+        controls.addView(row)
+        val said = Lx.caption(context, "", Lx.MUTED, 2)
+        controls.addView(said, Lx.lp(context, top = 8f))
+        val read = {
+            val d = day.text.toString().toIntOrNull() ?: 0
+            val m = month.text.toString().toIntOrNull() ?: 0
+            val problem =
+                when {
+                    d == 0 && m == 0 -> null
+                    d == 0 || m == 0 -> T("Type both the day and the month, or leave both empty.")
+                    m > 12 -> T("The month is a number from 1 to 12.")
+                    d > daysIn(m) -> T("%s has %s days.").format(monthName(m), daysIn(m))
+                    else -> null
+                }
+            birthdayOk = problem == null
+            said.text = problem ?: if (m == 0) T("No birthday set.") else T("Birthday: %s").format(dayAndMonth(d, m))
+            said.setTextColor(if (problem == null) Lx.MUTED else Lx.AMBER)
+            if (problem == null && (d != mii.birthDay || m != mii.birthMonth)) {
+                mii.birthDay = d
+                mii.birthMonth = m
+                changed()
+            }
+        }
+        watch(day) { read() }
+        watch(month) { read() }
+        read()
     }
 
-    private fun slider(label: String, min: Int, max: Int, get: () -> Int, set: (Int) -> Unit, format: (Int) -> String) {
-        controls.addView(
-            Lx.slider(context, label, min, max, get(), format) {
-                set(it)
-                changed()
-            },
-        )
+    private fun numberBox(row: LinearLayout, label: String, hint: String, value: Int, end: Float = 0f): EditText {
+        val box = Lx.vbox(context)
+        box.addView(Lx.label(context, label, Lx.MUTED, 11f), Lx.lp(context, bottom = 6f))
+        val input = Lx.textField(context, hint, if (value == 0) "" else value.toString(), 2)
+        input.inputType = InputType.TYPE_CLASS_NUMBER
+        box.addView(input)
+        row.addView(box, Lx.lp(context, 0f, -2f, 1f, end = end))
+        return input
+    }
+
+    /** 29 for February: a Mii's birthday has no year. */
+    private fun daysIn(month: Int): Int = intArrayOf(31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+
+    /** "24 December" or "December 24", as this phone's language writes it. */
+    private fun dayAndMonth(day: Int, month: Int): String {
+        val locale = java.util.Locale.getDefault()
+        val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "dMMMM")
+        val date = java.util.Calendar.getInstance().apply {
+            clear()
+            set(2000, month - 1, day) // a leap year, for 29 February
+        }
+        return java.text.SimpleDateFormat(pattern, locale).format(date.time)
     }
 
     // --- Tabs ---
@@ -417,11 +487,9 @@ internal class MiiEditorPage(
         field("Made by", "Creator's name", { mii.creatorName }, { mii.creatorName = it })
         choice("Gender", listOf("Boy", "Girl"), { if (mii.isGirl) 1 else 0 }, { mii.isGirl = it == 1 })
         swatches("Favorite colour", RflColors.FAVORITE, { mii.favoriteColor }, { mii.favoriteColor = it }, Mii.FAVORITE_COLOR_NAMES)
-        section("Birthday")
-        slider("Month", 0, 12, { mii.birthMonth }, { mii.birthMonth = it }) { if (it == 0) T("Not set") else monthName(it) }
-        slider("Day", 0, 31, { mii.birthDay }, { mii.birthDay = it }) { if (it == 0) T("Not set") else it.toString() }
+        birthday()
         section("More")
-        toggle("Favorite", "Marked as a favorite in the Mii Channel", { mii.isFavorite }, { mii.isFavorite = it })
+        toggle("Favorite", "Marked as a favorite in the Mii Channel: wears red trousers", { mii.isFavorite }, { mii.isFavorite = it })
         toggle("Allow copying and mingling", "Lets this Mii travel to other consoles", { !mii.mingleOff }, { mii.mingleOff = !it })
     }
 
@@ -431,12 +499,12 @@ internal class MiiEditorPage(
     /** Height and weight, on the whole Mii: the picture shows it standing while this tab is open. */
     private fun bodyTab() {
         moves(
-            // 128 settings each: a tap moves 4 (the slider does single steps).
-            axis("Height", Icon.ARROW_DOWN to "Shorter", Icon.ARROW_UP to "Taller", 0, 127, { mii.height }, { mii.height = it }, step = 4),
-            axis("Weight", Icon.CLOSER to "Slimmer", Icon.APART to "Heavier", 0, 127, { mii.weight }, { mii.weight = it }, step = 4),
+            // 128 settings each: a tap moves one, and holding speeds up.
+            axis("Height", Icon.ARROW_DOWN to "Shorter", Icon.ARROW_UP to "Taller", 0, 127, { mii.height }, { mii.height = it }),
+            axis("Weight", Icon.CLOSER to "Slimmer", Icon.APART to "Heavier", 0, 127, { mii.weight }, { mii.weight = it }),
         )
         controls.addView(
-            Lx.caption(context, T("64 is average for both. The camera stays put, so a taller Mii stands taller in the picture."), Lx.FAINT, 3),
+            Lx.caption(context, T("Tap an arrow for one step, or hold it to keep going. The camera stays put, so a taller Mii stands taller in the picture."), Lx.FAINT, 3),
             Lx.lp(context, top = 6f),
         )
         swatches("Shirt (favorite colour)", RflColors.FAVORITE, { mii.favoriteColor }, { mii.favoriteColor = it }, Mii.FAVORITE_COLOR_NAMES)
@@ -537,6 +605,11 @@ internal class MiiEditorPage(
             host.toast(T("Give the Mii a name first."), Lx.Tone.INFO)
             tabStrip.select(0)
             selectTab(0)
+            return
+        }
+        if (!birthdayOk) {
+            // Only ever false on the Info tab, where the line under the birthday says what's wrong.
+            host.toast(T("That birthday isn't a date: fix it, or clear both boxes."), Lx.Tone.INFO)
             return
         }
         host.guardGameRunning {

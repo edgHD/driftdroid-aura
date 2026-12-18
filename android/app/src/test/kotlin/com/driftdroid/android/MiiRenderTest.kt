@@ -232,6 +232,8 @@ class MiiRenderTest {
         }
         contactSheet(File(out, "pair.png"), 2, 2, 200, 300) { renderer.body(if (it == 0) plain else girl, 200, 300) }
         contactSheet(File(out, "pair-large.png"), 2, 2, 420, 640) { renderer.body((if (it == 0) plain else girl).copy(favorite = 0), 420, 640) }
+        // Marked as a favourite: red trousers and shoes.
+        contactSheet(File(out, "pair-favorite.png"), 2, 2, 200, 300) { renderer.body((if (it == 0) plain else girl).copy(favoriteMii = true), 200, 300) }
         contactSheet(File(out, "sheet-bust.png"), 4, 4, 220, 270) {
             val who = if (it % 2 == 0) plain else girl
             renderer.bust(who.copy(weight = if (it < 2) 64 else 127), 220, 270, yaw = if (it == 3) 30f else 0f)

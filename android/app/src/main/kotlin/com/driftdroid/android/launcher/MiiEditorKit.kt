@@ -2,7 +2,6 @@ package com.driftdroid.android.launcher
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -12,11 +11,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
-import android.widget.TextView
 import com.driftdroid.android.T
 import com.driftdroid.android.ui.Icon
 import com.driftdroid.android.ui.IconDrawable
@@ -170,7 +166,8 @@ internal class Axis(
 
 /**
  * The move pad beside the Mii: a row per [Axis] - a button each way with its name between - that
- * repeats while held, so a long press glides a part across the face. A [Toggle] adds one plain
+ * repeats while held, so a long press glides a part across the face (and, on a long range like
+ * height, speeds up after a moment). A [Toggle] adds one plain
  * button (flip the parting).
  */
 internal class MovePad(context: Context, private val onChange: () -> Unit) : LinearLayout(context) {
@@ -190,8 +187,9 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
         rows.clear()
         for (axis in axes) {
             val row = Lx.hbox(context)
-            val less = button(axis.lessIcon, axis.lessLabel) { step(axis, -axis.step) }
-            val more = button(axis.moreIcon, axis.moreLabel) { step(axis, axis.step) }
+            val long = axis.max - axis.min > LONG_RANGE
+            val less = button(axis.lessIcon, axis.lessLabel, long) { step(axis, -axis.step * it) }
+            val more = button(axis.moreIcon, axis.moreLabel, long) { step(axis, axis.step * it) }
             row.addView(less)
             val name = Lx.label(context, axis.label, Lx.MUTED, 10.5f)
             name.gravity = Gravity.CENTER
@@ -229,7 +227,7 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun button(icon: Icon, label: String, action: () -> Boolean): View {
+    private fun button(icon: Icon, label: String, long: Boolean, action: (Int) -> Boolean): View {
         val b = ImageView(context)
         b.setImageDrawable(IconDrawable(icon, Lx.TEXT))
         val p = Lx.dp(context, 9f)
@@ -239,13 +237,14 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
         b.layoutParams = LayoutParams(Lx.dp(context, 46f), Lx.dp(context, 40f))
         b.isClickable = true
         b.isFocusable = true
-        // A tap moves one step; holding keeps stepping, faster after a moment.
+        // A tap moves one step; holding keeps stepping, faster after a moment, and on a long range
+        // several steps at a time after that.
         val repeat = object : Runnable {
             var count = 0
 
             override fun run() {
                 if (!b.isPressed || !b.isEnabled) return
-                if (!action()) return
+                if (!action(if (long && count > 12) 3 else 1)) return
                 count++
                 handler.postDelayed(this, if (count > 6) 45L else 110L)
             }
@@ -255,7 +254,7 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
                 MotionEvent.ACTION_DOWN -> {
                     if (!v.isEnabled) return@setOnTouchListener false
                     v.isPressed = true
-                    action()
+                    action(1)
                     repeat.count = 0
                     handler.postDelayed(repeat, 380L)
                 }
@@ -271,82 +270,68 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
             true
         }
         // Keyboard and gamepad: a click is one step.
-        b.setOnClickListener { action() }
+        b.setOnClickListener { action(1) }
         return b
     }
-}
 
-/** A slim slider on one line: name, track, value. [sync] moves it when the pad changes the value. */
-internal class CompactSlider(context: Context, private val axis: Axis, private val onChange: () -> Unit) : LinearLayout(context) {
-    private val seek = SeekBar(context)
-    private val value: TextView = Lx.display(context, "", 15f, Lx.TEXT)
-
-    init {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = Lx.dp(context, 40f)
-        addView(Lx.text(context, T(axis.label), 13.5f, Lx.TEXT, Lx.MEDIUM, 1), Lx.lp(context, 78f, -2f))
-        seek.max = axis.max - axis.min
-        seek.progressTintList = ColorStateList.valueOf(Lx.ACCENT)
-        seek.progressBackgroundTintList = ColorStateList.valueOf(Lx.LINE)
-        seek.thumbTintList = ColorStateList.valueOf(Lx.TEXT)
-        seek.setOnSeekBarChangeListener(
-            object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    axis.set(axis.min + progress)
-                    value.text = (axis.min + progress).toString()
-                    onChange()
-                }
-
-                override fun onStartTrackingTouch(bar: SeekBar) {}
-
-                override fun onStopTrackingTouch(bar: SeekBar) {}
-            },
-        )
-        addView(seek, Lx.lp(context, 0f, -2f, 1f))
-        value.gravity = Gravity.END
-        addView(value, Lx.lp(context, 30f, -2f))
-        contentDescription = T(axis.label)
-        sync()
-    }
-
-    fun sync() {
-        val v = axis.get()
-        seek.progress = (v - axis.min).coerceIn(0, axis.max - axis.min)
-        value.text = v.toString()
+    private companion object {
+        /** Ranges wider than this (height, weight) take bigger steps once held for a while. */
+        const val LONG_RANGE = 60
     }
 }
 
-/** A row of round colour swatches, the picked one ringed. Scrolls sideways if it doesn't fit. */
+/**
+ * Round colour swatches, the picked one ringed. They wrap onto as few rows as the width needs, the
+ * rows evenly filled: twelve that don't fit in one row become two rows of six.
+ */
 internal class Swatches(
     context: Context,
     private val palette: IntArray,
     private val get: () -> Int,
     private val pick: (Int) -> Unit,
     names: List<String>? = null,
-) : HorizontalScrollView(context) {
+) : ViewGroup(context) {
     private val dots = ArrayList<FrameLayout>()
+    private val size = Lx.dp(context, 34f)
+    private val gap = Lx.dp(context, 8f)
+    private var perRow = palette.size
 
     init {
-        isHorizontalScrollBarEnabled = false
-        val row = Lx.hbox(context)
         palette.forEachIndexed { i, color ->
             val dot = FrameLayout(context)
             val check = ImageView(context)
             val light = android.graphics.Color.luminance(color) > 0.45f
             check.setImageDrawable(IconDrawable(Icon.CHECK, if (light) Lx.BG else Lx.TEXT))
-            dot.addView(check, FrameLayout.LayoutParams(Lx.dp(context, 18f), Lx.dp(context, 18f), Gravity.CENTER))
+            dot.addView(check, FrameLayout.LayoutParams(Lx.dp(context, 16f), Lx.dp(context, 16f), Gravity.CENTER))
             dot.contentDescription = names?.getOrNull(i)?.let { T(it) } ?: T("Colour %s").format(i + 1)
             dot.setOnClickListener {
                 pick(i)
                 sync()
             }
             dots += dot
-            row.addView(dot, Lx.lp(context, 40f, 40f, end = if (i < palette.size - 1) 10f else 0f))
+            addView(dot)
         }
-        addView(row)
         sync()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        val fit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) palette.size else max(1, (width + gap) / (size + gap))
+        val rows = (palette.size + fit - 1) / fit
+        perRow = (palette.size + rows - 1) / rows
+        val spec = MeasureSpec.makeMeasureSpec(size, MeasureSpec.EXACTLY)
+        for (i in 0 until childCount) getChildAt(i).measure(spec, spec)
+        val used = perRow * size + (perRow - 1) * gap + paddingLeft + paddingRight
+        val w = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) used else MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, rows * size + (rows - 1) * gap + paddingTop + paddingBottom)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        for (i in 0 until childCount) {
+            val x = paddingLeft + (i % perRow) * (size + gap)
+            val y = paddingTop + (i / perRow) * (size + gap)
+            getChildAt(i).layout(x, y, x + size, y + size)
+        }
     }
 
     fun sync() {

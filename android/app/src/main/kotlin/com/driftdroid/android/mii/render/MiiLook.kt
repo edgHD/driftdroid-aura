@@ -53,6 +53,8 @@ internal data class MiiLook(
     val weight: Int = 64,
     /** A girl's Mii wears a tunic; a boy's a shirt and trousers. */
     val girl: Boolean = false,
+    /** Marked as a favourite: red trousers. */
+    val favoriteMii: Boolean = false,
     val parts: Int = ALL,
 ) {
     fun has(part: Int): Boolean = parts and part != 0
@@ -130,6 +132,7 @@ internal data class MiiLook(
                 height = m.height,
                 weight = m.weight,
                 girl = m.isGirl,
+                favoriteMii = m.isFavorite,
                 parts = parts,
             )
     }
