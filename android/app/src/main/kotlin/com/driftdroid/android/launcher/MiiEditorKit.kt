@@ -2,23 +2,41 @@ package com.driftdroid.android.launcher
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.Scroller
 import com.driftdroid.android.T
 import com.driftdroid.android.ui.Icon
 import com.driftdroid.android.ui.IconDrawable
 import com.driftdroid.android.ui.Lx
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** Square cells, [columns] to a row, [gapPx] apart. */
 internal class FixedGrid(context: Context, private val columns: Int, private val gapPx: Int) : ViewGroup(context) {
@@ -170,7 +188,7 @@ internal class Axis(
  * height, speeds up after a moment). A [Toggle] adds one plain
  * button (flip the parting).
  */
-internal class MovePad(context: Context, private val onChange: () -> Unit) : LinearLayout(context) {
+internal class MovePad(context: Context, private val onChange: (direction: Int) -> Unit) : LinearLayout(context) {
     class Toggle(val icon: Icon, val label: String, val action: () -> Unit)
 
     private class Row(val axis: Axis, val less: View, val more: View)
@@ -193,7 +211,9 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
             row.addView(less)
             val name = Lx.label(context, axis.label, Lx.MUTED, 10.5f)
             name.gravity = Gravity.CENTER
-            row.addView(name, Lx.lp(context, 0f, -2f, 1f, start = 4f, end = 4f))
+            // Smaller rather than cut off ("UP/DO...") where the column is narrow.
+            name.setAutoSizeTextTypeUniformWithConfiguration(7, 10, 1, TypedValue.COMPLEX_UNIT_SP)
+            row.addView(name, Lx.lp(context, 0f, 40f, 1f, start = 4f, end = 4f))
             row.addView(more)
             addView(row, Lx.lp(context, top = if (rows.isEmpty()) 0f else 6f))
             rows += Row(axis, less, more)
@@ -221,7 +241,7 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
         val n = (v + by).coerceIn(axis.min, axis.max)
         if (n == v) return false
         axis.set(n)
-        onChange()
+        onChange(if (by > 0) 1 else -1)
         sync()
         return true
     }
@@ -281,8 +301,8 @@ internal class MovePad(context: Context, private val onChange: () -> Unit) : Lin
 }
 
 /**
- * Round colour swatches, the picked one ringed. They wrap onto as few rows as the width needs, the
- * rows evenly filled: twelve that don't fit in one row become two rows of six.
+ * Round colour swatches in one row, the picked one ringed. When the row is wider than the room it
+ * slides sideways, faded at the cut edge, and turns to keep the picked colour in view.
  */
 internal class Swatches(
     context: Context,
@@ -290,13 +310,20 @@ internal class Swatches(
     private val get: () -> Int,
     private val pick: (Int) -> Unit,
     names: List<String>? = null,
-) : ViewGroup(context) {
+) : HorizontalScrollView(context) {
     private val dots = ArrayList<FrameLayout>()
     private val size = Lx.dp(context, 34f)
     private val gap = Lx.dp(context, 8f)
-    private var perRow = palette.size
+    private var revealed = -1
+
+    /** The row's height. */
+    val rowHeight: Int get() = size
 
     init {
+        isHorizontalScrollBarEnabled = false
+        isHorizontalFadingEdgeEnabled = true
+        setFadingEdgeLength(Lx.dp(context, 28f))
+        val row = Lx.hbox(context)
         palette.forEachIndexed { i, color ->
             val dot = FrameLayout(context)
             val check = ImageView(context)
@@ -309,29 +336,15 @@ internal class Swatches(
                 sync()
             }
             dots += dot
-            addView(dot)
+            row.addView(dot, LinearLayout.LayoutParams(size, size).apply { if (i < palette.size - 1) marginEnd = gap })
         }
+        addView(row)
         sync()
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-        val fit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) palette.size else max(1, (width + gap) / (size + gap))
-        val rows = (palette.size + fit - 1) / fit
-        perRow = (palette.size + rows - 1) / rows
-        val spec = MeasureSpec.makeMeasureSpec(size, MeasureSpec.EXACTLY)
-        for (i in 0 until childCount) getChildAt(i).measure(spec, spec)
-        val used = perRow * size + (perRow - 1) * gap + paddingLeft + paddingRight
-        val w = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) used else MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(w, rows * size + (rows - 1) * gap + paddingTop + paddingBottom)
-    }
-
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        for (i in 0 until childCount) {
-            val x = paddingLeft + (i % perRow) * (size + gap)
-            val y = paddingTop + (i / perRow) * (size + gap)
-            getChildAt(i).layout(x, y, x + size, y + size)
-        }
+        super.onLayout(changed, l, t, r, b)
+        reveal(get(), smooth = false)
     }
 
     fun sync() {
@@ -345,5 +358,345 @@ internal class Swatches(
             d.background = shape
             d.getChildAt(0).visibility = if (on) View.VISIBLE else View.GONE
         }
+        if (isLaidOut) reveal(current, smooth = true)
+    }
+
+    /** Slides the picked colour into view if it's past the edge. */
+    private fun reveal(index: Int, smooth: Boolean) {
+        if (index == revealed || index !in palette.indices || width == 0) return
+        revealed = index
+        val x = index * (size + gap)
+        if (x >= scrollX && x + size <= scrollX + width) return
+        val to = (x - (width - size) / 2).coerceAtLeast(0)
+        if (smooth) smoothScrollTo(to, 0) else scrollTo(to, 0)
+    }
+}
+
+/**
+ * The top of the editor on a phone held upright: the Mii on the left, [stageHeight] tall; its name
+ * and the move pad on the right; and the open tab's [colors] in the room left under the pad, where
+ * they slide sideways if they don't all fit. With no room there for even one row, the colours go
+ * under the Mii instead, across the whole width.
+ */
+@SuppressLint("ViewConstructor")
+internal class MiiTop(
+    context: Context,
+    private val stage: View,
+    private val side: View,
+    private val colors: LinearLayout,
+    private val stageHeight: Int,
+) : ViewGroup(context) {
+    private val gap = Lx.dp(context, 12f)
+    private var beside = true
+
+    init {
+        addView(stage)
+        addView(side)
+        addView(colors)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val inner = width - paddingLeft - paddingRight
+        val stageWidth = ((inner - gap) * STAGE_SHARE).toInt()
+        val sideWidth = inner - gap - stageWidth
+        stage.measure(exactly(stageWidth), exactly(stageHeight))
+        side.measure(exactly(sideWidth), UNSPECIFIED)
+        var height = max(stageHeight, side.measuredHeight)
+        if (colors.visibility != View.GONE) {
+            val room = stageHeight - side.measuredHeight - gap
+            beside = room >= least(colors, sideWidth)
+            if (beside) {
+                colors.measure(exactly(sideWidth), MeasureSpec.makeMeasureSpec(room, MeasureSpec.AT_MOST))
+            } else {
+                colors.measure(exactly(inner), UNSPECIFIED)
+                height += gap + colors.measuredHeight
+            }
+        }
+        setMeasuredDimension(width, height + paddingTop + paddingBottom)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val x = paddingLeft
+        val y = paddingTop
+        stage.layout(x, y, x + stage.measuredWidth, y + stage.measuredHeight)
+        val sideX = x + stage.measuredWidth + gap
+        side.layout(sideX, y, sideX + side.measuredWidth, y + side.measuredHeight)
+        if (colors.visibility == View.GONE) return
+        val (cx, cy) = if (beside) sideX to y + side.measuredHeight + gap else x to y + max(stageHeight, side.measuredHeight) + gap
+        colors.layout(cx, cy, cx + colors.measuredWidth, cy + colors.measuredHeight)
+    }
+
+    /** The height [box] needs to show its labels and one row of each set of swatches. */
+    private fun least(box: LinearLayout, width: Int): Int {
+        var h = box.paddingTop + box.paddingBottom
+        for (i in 0 until box.childCount) {
+            val v = box.getChildAt(i)
+            if (v.visibility == View.GONE) continue
+            val lp = v.layoutParams as? MarginLayoutParams
+            h += (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+            h += if (v is Swatches) v.rowHeight else v.run { measure(exactly(width), UNSPECIFIED); measuredHeight }
+        }
+        return h
+    }
+
+    private fun exactly(px: Int) = MeasureSpec.makeMeasureSpec(px, MeasureSpec.EXACTLY)
+
+    private companion object {
+        /** The Mii's share of the width; the pad and colours get the rest. */
+        const val STAGE_SHARE = 1.1f / 2.1f
+        val UNSPECIFIED = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+    }
+}
+
+/**
+ * A wheel of choices, like a phone's clock or date picker: the picked one in the band in the
+ * middle, two either side of it fading out. Drag or fling it and it settles on the nearest; tap one
+ * above or below to bring it to the middle. [onPick] hears every choice made on the wheel itself
+ * (by finger, keys, mouse wheel or TalkBack), not those [setItems] and [select] make.
+ */
+@SuppressLint("ViewConstructor")
+internal class Wheel(context: Context, private val label: String, private val onPick: (Int) -> Unit) : View(context) {
+    private var items: List<String> = emptyList()
+    private val row = Lx.dp(context, 40f).toFloat()
+    private val inset = Lx.dp(context, 6f).toFloat()
+    private val radius = Lx.dp(context, 10f).toFloat()
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val band = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bandRect = RectF()
+    private val scroller = Scroller(context)
+    private val config = ViewConfiguration.get(context)
+    private var tracker: VelocityTracker? = null
+
+    /** Item i is in the middle when this is i rows. */
+    private var offset = 0f
+    private var picked = 0
+    private var centred = 0
+    private var downY = 0f
+    private var lastY = 0f
+    private var dragging = false
+
+    val value: Int get() = picked
+
+    init {
+        isFocusable = true
+        isClickable = true
+        background = Lx.rounded(context, Lx.SURFACE, 12f)
+    }
+
+    /** New choices with [index] picked: the wheel rolls there (or jumps, without [animate]). */
+    fun setItems(items: List<String>, index: Int, animate: Boolean = true) {
+        this.items = items
+        picked = index.coerceIn(0, max(0, items.size - 1))
+        describe()
+        if (animate) {
+            roll(picked)
+        } else {
+            scroller.forceFinished(true)
+            offset = picked * row
+            centred = picked
+            invalidate()
+        }
+    }
+
+    /** Rolls to [index]. */
+    fun select(index: Int) = setItems(items, index)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+        setMeasuredDimension(resolveSize(Lx.dp(context, 120f), widthMeasureSpec), (row * SHOWN).roundToInt())
+
+    override fun onDraw(canvas: Canvas) {
+        val mid = height / 2f
+        bandRect.set(inset, mid - row / 2f, width - inset, mid + row / 2f)
+        band.style = Paint.Style.FILL
+        band.color = Lx.SURFACE_HI
+        canvas.drawRoundRect(bandRect, radius, radius, band)
+        if (isFocused) {
+            band.style = Paint.Style.STROKE
+            band.strokeWidth = Lx.dp(context, 2f).toFloat()
+            band.color = Lx.ACCENT
+            canvas.drawRoundRect(bandRect, radius, radius, band)
+        }
+        if (items.isEmpty()) return
+        val room = width - inset * 4f
+        val first = max(0, floor((offset - mid) / row).toInt())
+        val last = min(items.size - 1, ceil((offset + mid) / row).toInt())
+        for (i in first..last) {
+            val y = mid + i * row - offset
+            val away = abs(y - mid) / row
+            val inBand = away < 0.5f
+            text.typeface = if (inBand) Lx.MEDIUM else Typeface.DEFAULT
+            text.textSize = sp(15f + 3f * (1f - away).coerceIn(0f, 1f))
+            val w = text.measureText(items[i])
+            if (w > room) text.textSize *= room / w
+            text.color = Lx.alpha(if (inBand) Lx.TEXT else Lx.MUTED, (1f - away / 2.8f).coerceIn(0.12f, 1f))
+            canvas.drawText(items[i], width / 2f, y - (text.descent() + text.ascent()) / 2f, text)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!isEnabled || items.isEmpty()) return false
+        val t = tracker ?: VelocityTracker.obtain().also { tracker = it }
+        t.addMovement(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scroller.forceFinished(true)
+                // Up and down turn the wheel, not the page around it.
+                parent?.requestDisallowInterceptTouchEvent(true)
+                downY = e.y
+                lastY = e.y
+                dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging && abs(e.y - downY) > config.scaledTouchSlop) dragging = true
+                if (dragging) {
+                    offset = (offset - (e.y - lastY)).coerceIn(0f, (items.size - 1) * row)
+                    tick()
+                    invalidate()
+                }
+                lastY = e.y
+            }
+            MotionEvent.ACTION_UP -> {
+                if (dragging) {
+                    t.computeCurrentVelocity(1000, config.scaledMaximumFlingVelocity.toFloat())
+                    val v = t.yVelocity
+                    if (abs(v) > config.scaledMinimumFlingVelocity) fling(-v) else roll(nearest())
+                } else {
+                    // A tap: the row under the finger comes to the middle.
+                    val rows = ((e.y - height / 2f) / row).roundToInt()
+                    roll((nearest() + rows).coerceIn(0, items.size - 1))
+                    performClick()
+                }
+                release()
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                roll(nearest())
+                release()
+            }
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun computeScroll() {
+        if (!scroller.computeScrollOffset()) return
+        offset = scroller.currY.toFloat()
+        tick()
+        if (scroller.isFinished) settle()
+        postInvalidateOnAnimation()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> choose(picked - 1) || super.onKeyDown(keyCode, event)
+            KeyEvent.KEYCODE_DPAD_DOWN -> choose(picked + 1) || super.onKeyDown(keyCode, event)
+            else -> super.onKeyDown(keyCode, event)
+        }
+
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        if (e.isFromSource(InputDevice.SOURCE_CLASS_POINTER) && e.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (v != 0f) return choose(picked + if (v > 0f) -1 else 1)
+        }
+        return super.onGenericMotionEvent(e)
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        invalidate()
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.isScrollable = true
+        if (picked > 0) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+        if (picked < items.size - 1) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean =
+        when (action) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> choose(picked + 1)
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> choose(picked - 1)
+            else -> super.performAccessibilityAction(action, arguments)
+        }
+
+    private fun nearest(): Int = (offset / row).roundToInt().coerceIn(0, max(0, items.size - 1))
+
+    private fun roll(index: Int) {
+        scroller.forceFinished(true)
+        val from = offset.roundToInt()
+        val to = (index * row).roundToInt()
+        if (from == to) {
+            offset = to.toFloat()
+            settle()
+            invalidate()
+            return
+        }
+        val rows = abs(to - from) / row
+        scroller.startScroll(0, from, 0, to - from, (140 + 45 * rows).toInt().coerceAtMost(450))
+        postInvalidateOnAnimation()
+    }
+
+    private fun fling(velocity: Float) {
+        val end = ((items.size - 1) * row).roundToInt()
+        scroller.fling(0, offset.roundToInt(), 0, velocity.roundToInt(), 0, 0, 0, end)
+        // Land on a row, not between two.
+        scroller.finalY = ((scroller.finalY / row).roundToInt() * row).roundToInt().coerceIn(0, end)
+        postInvalidateOnAnimation()
+    }
+
+    /** At rest on a row: tells [onPick] if that's a new choice. */
+    private fun settle() {
+        val i = nearest()
+        offset = i * row
+        if (i == picked) return
+        picked = i
+        describe()
+        post { onPick(i) }
+    }
+
+    /** A choice by key, mouse wheel or TalkBack: made at once, then rolled to. */
+    private fun choose(index: Int): Boolean {
+        if (items.isEmpty()) return false
+        val i = index.coerceIn(0, items.size - 1)
+        if (i == picked) return false
+        picked = i
+        describe()
+        roll(i)
+        onPick(i)
+        return true
+    }
+
+    /** A soft click each time a new choice passes through the band. */
+    private fun tick() {
+        val c = nearest()
+        if (c == centred) return
+        centred = c
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    private fun release() {
+        tracker?.recycle()
+        tracker = null
+    }
+
+    private fun describe() {
+        val item = items.getOrNull(picked)
+        contentDescription = "${T(label)}: ${if (item == null || item == NONE) T("Not set") else item}"
+    }
+
+    private fun sp(value: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
+
+    companion object {
+        /** The "not set" choice at the top of a wheel. */
+        const val NONE = "\u2013"
+
+        /** Rows in view: the picked one and two either side. */
+        private const val SHOWN = 5
     }
 }
